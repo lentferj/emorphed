@@ -37,7 +37,7 @@ from dataclasses import dataclass
 
 from emu import banks, records
 from emu import messages as m
-from emu.bridge import PRESET_GAP
+from emu.bridge import DEFAULT_TIMEOUT, PRESET_GAP
 from emu.device import Device
 
 __all__ = [
@@ -125,14 +125,52 @@ def selection(
     return tuple(chosen)
 
 
+@dataclass(frozen=True)
+class _ReadOutcome:
+    """One slot's result: a record, a failure, or both absent on success."""
+
+    record: CapturedRecord | None
+    failure: CaptureFailure | None
+    abandon_region: bool
+
+
+def _read_slot(device: Device, slot: banks.Slot) -> _ReadOutcome:
+    """Read one slot, turning every expected failure into an outcome.
+
+    A short midimap dump inherits both ``ProtocolError`` and
+    ``TimeoutError``; it is a malformed reply, so it is treated as one
+    failure rather than as proof that the region is absent, and only a
+    bare ``TimeoutError`` asks the caller to abandon the rest of the
+    region.
+    """
+    try:
+        words = _read_words(device, slot)
+        body = records.validate_body(m.to_words(words), slot.kind)
+    except m.ProtocolError as exc:
+        return _ReadOutcome(None, CaptureFailure(slot, str(exc)), False)
+    except TimeoutError as exc:
+        return _ReadOutcome(None, CaptureFailure(slot, str(exc)), True)
+    except OSError as exc:
+        return _ReadOutcome(None, CaptureFailure(slot, str(exc)), False)
+    return _ReadOutcome(CapturedRecord(slot, body), None, False)
+
+
 def _read_words(device: Device, slot: banks.Slot) -> list[int]:
-    """One stored record, by the read method its kind calls for."""
+    """One stored record, by the read method its kind calls for.
+
+    ``read_midimap``'s own default timeout is :data:`emu.bridge.BANK_TIMEOUT`
+    (40 s), sized for a whole-bank reply; a capture asks for one stored
+    object at a time, so it is bounded here to the ordinary single-request
+    timeout instead, the same bound a preset or hyperpreset read already
+    gets implicitly. Without this a card-midimap sweep with no card fitted
+    would wait 40 s per slot, far past the shutdown grace period.
+    """
     if slot.kind == banks.Kind.PRESET:
         return device.read_preset(slot.index)
     if slot.kind == banks.Kind.HYPERPRESET:
         return device.read_hyperpreset(slot.index)
     if slot.kind == banks.Kind.MIDIMAP:
-        return device.read_midimap(slot.index)
+        return device.read_midimap(slot.index, timeout=DEFAULT_TIMEOUT)
     raise ValueError(f"no capture reader for kind {slot.kind!r}")
 
 
@@ -146,7 +184,11 @@ def capture(
 ) -> CaptureOutcome:
     """Read every selected slot, returning records and bounded failures.
 
-    Cancellation is cooperative between requests. A timeout records the
+    Cancellation is cooperative between requests, **and is also checked
+    right after the request in flight when this call started**: a cancel
+    set while the last selected slot's read was still in progress must
+    still cancel the sweep, not be mistaken for a sweep that simply ran to
+    completion a moment before the user stopped it. A timeout records the
     failing slot, abandons the rest of that slot's region and moves on to
     the next selected region; a protocol or transport error records one
     failure and continues with the next slot. Programming errors are not
@@ -175,23 +217,17 @@ def capture(
         requested += 1
         if progress is not None:
             progress(slot, requested, planned)
-        try:
-            words = _read_words(device, slot)
-            body = records.validate_body(m.to_words(words), slot.kind)
-        except m.ProtocolError as exc:
-            # A short midimap dump inherits both ProtocolError and
-            # TimeoutError; it is a malformed reply, so it is treated as
-            # one failure rather than as proof that the region is absent.
-            failures.append(CaptureFailure(slot, str(exc)))
-            continue
-        except TimeoutError as exc:
-            failures.append(CaptureFailure(slot, str(exc)))
+        outcome = _read_slot(device, slot)
+        if outcome.record is not None:
+            found.append(outcome.record)
+        if outcome.failure is not None:
+            failures.append(outcome.failure)
+        if outcome.abandon_region:
             abandoned.add(slot.region.id)
-            continue
-        except OSError as exc:
-            failures.append(CaptureFailure(slot, str(exc)))
-            continue
-        found.append(CapturedRecord(slot, body))
+        if cancel is not None and cancel.is_set():
+            cancelled = True
+            unattempted.extend(selected[position + 1 :])
+            break
 
     return CaptureOutcome(
         records=tuple(found),

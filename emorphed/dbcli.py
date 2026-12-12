@@ -77,6 +77,19 @@ def _target_path(path: str | None) -> str:
     return path or libdb.default_path()
 
 
+def _capture_target(args: argparse.Namespace) -> str:
+    """The library to use for a capture: memory, for an implicit demo target.
+
+    A demo sweep invents its data, so an unnamed ``--db`` must not resolve
+    to the user's real, persistent library -- the same rule
+    :func:`_capture_notes` already applies to the favourites snapshot. An
+    explicit ``--db`` is still honoured, even in demo.
+    """
+    if getattr(args, "demo", False) and args.db is None:
+        return ":memory:"
+    return _target_path(args.db)
+
+
 def _readonly_uri(path: str) -> str:
     quoted = urllib.parse.quote(os.path.abspath(path), safe="/")
     return f"file:{quoted}?mode=ro"
@@ -354,6 +367,16 @@ def _slot_notes(path: str | None) -> dict[tuple[str, int], SlotNote]:
     return notes
 
 
+def _capture_notes(
+    args: argparse.Namespace,
+) -> dict[tuple[str, int], SlotNote]:
+    """The annotation snapshot a capture copies, demo-safe by default."""
+    if args.demo and getattr(args, "favorites", None) is None:
+        # A demo sweep must not copy the user's real slot annotations.
+        return {}
+    return _slot_notes(getattr(args, "favorites", None))
+
+
 # --- command implementations -------------------------------------------------
 
 
@@ -409,7 +432,13 @@ def _import_sources(
     policy = syxdb.policy_of(args)
     total = WalkResult()
     committed = 0
+    partial = False
     for source, usable in sources:
+        # A source with rejected frames is a partial result even when its
+        # valid records import cleanly: the exit code is the only signal a
+        # script has that something in this file was not stored.
+        if source.issues:
+            partial = True
         if not usable:
             print(f"{source.path}: nothing of the requested kind")
             continue
@@ -428,6 +457,7 @@ def _import_sources(
                 f"{source.path}: rolled back: {exc}",
                 file=sys.stderr,
             )
+            partial = True
             continue
         total.inserted += result.inserted
         total.skipped += result.skipped
@@ -443,7 +473,7 @@ def _import_sources(
         f"{verb} {total.inserted} record(s), skipped {total.skipped}"
         + (f" from {committed} file(s)" if committed else "")
     )
-    return 0
+    return 1 if partial else 0
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -552,6 +582,7 @@ def _dedupe_discard(args: argparse.Namespace) -> int:
         groups = store.duplicate_groups(kind=args.kind)
         cleaned = 0
         deleted = 0
+        failed = False
         for group in groups:
             try:
                 group.with_tiers(libdb.CODEC)
@@ -560,6 +591,7 @@ def _dedupe_discard(args: argparse.Namespace) -> int:
                     f"group {group.best.id}: refused, {exc}",
                     file=sys.stderr,
                 )
+                failed = True
                 continue
             removed = 0
             for row in group.others:
@@ -571,6 +603,7 @@ def _dedupe_discard(args: argparse.Namespace) -> int:
                         f"group {group.best.id}: {row.id} failed: {exc}",
                         file=sys.stderr,
                     )
+                    failed = True
                     continue
                 removed += 1
             if removed:
@@ -584,7 +617,7 @@ def _dedupe_discard(args: argparse.Namespace) -> int:
             f"cleaned {cleaned} of {len(groups)} group(s), "
             f"deleted {deleted} row(s)"
         )
-    return 0
+    return 1 if failed else 0
 
 
 def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
@@ -594,11 +627,7 @@ def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
         print("error: capture needs a device (or --demo)", file=sys.stderr)
         return 1
     selected = cap.selection(args.region, args.slot or ())
-    if args.demo and getattr(args, "favorites", None) is None:
-        # A demo sweep must not copy the user's real slot annotations.
-        notes: dict[tuple[str, int], SlotNote] = {}
-    else:
-        notes = _slot_notes(getattr(args, "favorites", None))
+    notes = _capture_notes(args)
     label = ", ".join(sorted({slot.region.id for slot in selected}))
 
     def progress(slot: banks.Slot, done: int, total: int) -> None:
@@ -636,7 +665,7 @@ def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
         print(f"nothing captured from {label}", file=sys.stderr)
         return 1
     policy = syxdb.policy_of(args)
-    with mutable_store(args.db) as store:
+    with mutable_store(_capture_target(args)) as store:
         try:
             _check_target(store)
         except ValueError as exc:
@@ -740,7 +769,7 @@ def add_import_flags(
         sp.add_argument("file", nargs="+")
 
 
-def preflight(  # noqa: C901 -- one refusal per command
+def preflight(  # noqa: C901, PLR0912 -- one refusal per command
     args: argparse.Namespace,
 ) -> None:
     """Everything that can be refused before a port or library is opened."""
@@ -760,9 +789,25 @@ def preflight(  # noqa: C901 -- one refusal per command
             cap.selection(args.region, args.slot or ())
         except (LookupError, ValueError) as exc:
             raise UsageError(str(exc)) from exc
-        resolved = _target_path(args.db)
-        if resolved != ":memory:" and os.path.isdir(resolved):
-            raise UsageError(f"{resolved} is a directory, not a library file")
+        resolved = _capture_target(args)
+        if resolved != ":memory:":
+            if os.path.isdir(resolved):
+                raise UsageError(
+                    f"{resolved} is a directory, not a library file"
+                )
+            # An existing target is checked now, not after the device has
+            # already answered: a broken file or an incompatible schema is
+            # refused before any MIDI is opened, not after a slot is read.
+            if os.path.exists(resolved):
+                try:
+                    with snapshot_store(resolved) as probe:
+                        _check_target(probe)
+                except (ValueError, sqlite3.Error, OSError) as exc:
+                    raise UsageError(str(exc)) from exc
+        try:
+            _capture_notes(args)
+        except (sqlite3.Error, RuntimeError, OSError) as exc:
+            raise UsageError(str(exc)) from exc
     elif command == "db-import":
         for path in args.file:
             if os.path.isdir(path):

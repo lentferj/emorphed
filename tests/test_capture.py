@@ -115,6 +115,7 @@ class _FakeDevice:
 
     def __init__(self, *, fail: Any = None, hook: Any = None) -> None:
         self.calls: list[tuple[str, int]] = []
+        self.timeouts: list[tuple[str, float | None]] = []
         self.thread_ids: list[int] = []
         self.selects: list[banks.Slot] = []
         self.midimap_selects: list[int] = []
@@ -124,8 +125,11 @@ class _FakeDevice:
         self._fail = fail or {}
         self._hook = hook
 
-    def _call(self, name: str, index: int) -> list[int]:
+    def _call(
+        self, name: str, index: int, *, timeout: float | None = None
+    ) -> list[int]:
         self.calls.append((name, index))
+        self.timeouts.append((name, timeout))
         self.thread_ids.append(threading.get_ident())
         if self._hook is not None:
             self._hook(name, index)
@@ -142,17 +146,17 @@ class _FakeDevice:
     def read_preset(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:
-        return self._call("read_preset", index)
+        return self._call("read_preset", index, timeout=timeout)
 
     def read_hyperpreset(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:
-        return self._call("read_hyperpreset", index)
+        return self._call("read_hyperpreset", index, timeout=timeout)
 
     def read_midimap(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:
-        return self._call("read_midimap", index)
+        return self._call("read_midimap", index, timeout=timeout)
 
     def version(self) -> list[int]:
         return [1, 0, 0]
@@ -367,6 +371,19 @@ class TestCaptureOutcomes:
         assert outcome.failures[0].reason == "silent"
         assert outcome.unattempted == (banks.slot("P-RAM", 2),)
 
+    def test_midimap_reads_are_bounded_not_the_bank_timeout(self) -> None:
+        """A capture reads one stored object, not a whole bank reply.
+
+        ``read_midimap``'s own default is :data:`emu.bridge.BANK_TIMEOUT`
+        (40 s); left unbounded here, a no-card card-midimap sweep would
+        wait 40 s per slot, far longer than the app's shutdown grace
+        period. Capture must pass an explicit, ordinary request timeout.
+        """
+        chosen = cap.selection(("M-RAM",), (0,))
+        device = _FakeDevice()
+        cap.capture(device, chosen, sleep=_no_sleep)
+        assert device.timeouts == [("read_midimap", b.DEFAULT_TIMEOUT)]
+
     def test_cancellation_before_the_sweep_attempts_nothing(self) -> None:
         chosen = cap.selection(("P-RAM",), (0, 1, 2))
         event = threading.Event()
@@ -398,6 +415,29 @@ class TestCaptureOutcomes:
             banks.slot("P-RAM", 2),
         )
         assert device.calls == [("read_preset", 0)]
+
+    def test_cancellation_during_the_last_request_still_cancels(
+        self,
+    ) -> None:
+        """A cancel set while the final read is in flight is not a no-op.
+
+        Checking only before the next iteration would let this case run
+        the loop to its natural end and report ``cancelled=False``, as
+        though the user's cancel had arrived a moment too late to matter.
+        """
+        chosen = cap.selection(("P-RAM",), (0, 1))
+        event = threading.Event()
+
+        def hook(_name: str, index: int) -> None:
+            if index == 1:
+                event.set()
+
+        device = _FakeDevice(hook=hook)
+        outcome = cap.capture(device, chosen, cancel=event, sleep=_no_sleep)
+        assert outcome.cancelled
+        assert outcome.attempted == 2
+        assert [record.slot.index for record in outcome.records] == [0, 1]
+        assert outcome.unattempted == ()
 
     def test_progress_reports_attempted_over_planned(self) -> None:
         chosen = cap.selection(("P-RAM",), (0, 1, 2))

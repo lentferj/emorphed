@@ -98,7 +98,9 @@ class TestOwnership:
             await _open_library(app, pilot)
             store = app._library_store
             assert store is not None
-        app.close_library()
+        # No explicit app.close_library() here: this is what proves the
+        # store is closed by the app's own shutdown (on_unmount), not only
+        # by a caller that remembers to call close_library() afterwards.
         with pytest.raises((sqlite3.ProgrammingError, ValueError)):
             store.count()
 
@@ -108,7 +110,6 @@ class TestOwnership:
             app = _app(library_store=store)
             async with app.run_test() as pilot:
                 await _open_library(app, pilot)
-            app.close_library()
             assert store.count() == 0
         finally:
             store.close()
@@ -193,6 +194,36 @@ class TestCapture:
                 assert {row.source_kind for row in got} == {"device"}
                 assert {row.source_label for row in got} == {"M-RAM"}
                 assert app.screen is screen
+        finally:
+            store.close()
+
+    async def test_capture_stores_the_region_local_slot_not_the_index(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A card region's local numbers start at 0, not its wire index.
+
+        M-CARD's sixteen midimaps are wire indices 16-31; storing the
+        index as ``source_slot`` would label every one of them as if it
+        were sixteen slots further into the region than it is.
+        """
+        monkeypatch.setattr("emu.capture.PRESET_GAP", 0.0)
+        store = libdb.store(":memory:")
+        app = EmorphedApp(
+            DemoDevice(card=True), demo=True, library_store=store
+        )
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot, region="M-CARD")
+                await pilot.press("c")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ChoiceScreen)
+                )
+                await pilot.press("down", "enter")
+                await _until(pilot, lambda: store.count() == 16)  # noqa: PLR2004
+                got = store.list_records(kind="midimap")
+                slots = [row.source_slot for row in got]
+                assert all(slot is not None for slot in slots)
+                assert sorted(slots) == list(range(16))  # type: ignore[type-var]
         finally:
             store.close()
 

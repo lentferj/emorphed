@@ -562,6 +562,21 @@ class EmorphedApp(App[None]):
                 self._library_store.close()
         self._library_shut = True
 
+    def on_unmount(self) -> None:
+        """Close an owned library on every path out, not only ``close()``.
+
+        ``close()`` above is never called by Textual itself, so relying on
+        it alone would leave an app-owned store open whenever the app exits
+        through its normal event loop -- ``run()``/``run_async()`` in
+        production, or ``run_test()`` in a test -- rather than through that
+        method. ``Unmount`` is dispatched to the app during its own
+        ``_shutdown()``, which both of those paths go through, so this is
+        the one hook that actually fires either way. ``close_library`` is
+        idempotent, so an explicit earlier call (the CLI entrypoint's
+        ``finally``) costs nothing extra here.
+        """
+        self.close_library()
+
     def action_open_library(self) -> None:
         """Open the shared library screen on the region selected now."""
         if self._library_screen is not None:
@@ -837,7 +852,11 @@ class EmorphedApp(App[None]):
             name = libdb.CODEC.name(captured.body, captured.slot.kind).rstrip()
             items.append(
                 CaptureItem(
-                    slot=captured.slot.index,
+                    # The region-local number, like the CLI and the file
+                    # importer store it -- not the global SysEx index, which
+                    # would mislabel every region but the first in its kind
+                    # (e.g. M-CARD slot 0 would read back as source slot 16).
+                    slot=captured.slot.number,
                     name=name,
                     record=captured.body,
                     kind=captured.slot.kind,
@@ -849,11 +868,11 @@ class EmorphedApp(App[None]):
                 )
             )
         failures: list[tuple[int, str]] = [
-            (failure.slot.index, str(failure.reason))
+            (failure.slot.number, str(failure.reason))
             for failure in outcome.failures
         ]
         failures.extend(
-            (slot.index, "not attempted: the sweep stopped")
+            (slot.number, "not attempted: the sweep stopped")
             for slot in outcome.unattempted
         )
         busy = screen.refuse_if_busy()

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -218,8 +219,29 @@ class TestImport:
         bad[-2] ^= 0x01
         source = write_syx(tmp_path / "in.syx", bytes(bad), good)
         target = tmp_path / "lib.db"
-        assert main(["db-import", str(source), "--db", str(target)]) == 0
+        # 1, not 0: the valid record is kept, but a frame was lost, and the
+        # exit code is the only signal a script gets of that.
+        assert main(["db-import", str(source), "--db", str(target)]) == 1
         assert [row.name for row in rows(target)] == ["Good"]
+
+    def test_a_fully_rolled_back_transaction_is_a_failure(
+        self, tmp_path: Path
+    ) -> None:
+        """A transaction that never commits must not read as success.
+
+        Stands in for a disk-full or locked-database failure mid-insert: a
+        store with a trigger that always refuses the write.
+        """
+        source = two_presets(tmp_path / "in.syx")
+        target = tmp_path / "lib.db"
+        libdb.store(str(target)).close()
+        with sqlite3.connect(target) as conn:
+            conn.execute(
+                "CREATE TRIGGER forbid_insert BEFORE INSERT ON records "
+                "BEGIN SELECT RAISE(FAIL, 'disk full'); END"
+            )
+        assert main(["db-import", str(source), "--db", str(target)]) == 1
+        assert rows(target) == []
 
 
 class TestListingAndAnnotations:
@@ -322,6 +344,23 @@ class TestDedupe:
         # and does not move the body or its digests.
         assert first.id not in survivors
         assert survivors[second.id].favourite
+
+    def test_discard_is_a_failure_when_a_row_cannot_be_removed(
+        self, tmp_path: Path
+    ) -> None:
+        target = self._library(tmp_path)
+        survivor, blocked = rows(target)[0], rows(target)[1]
+        with sqlite3.connect(target) as conn:
+            conn.execute(
+                "CREATE TRIGGER forbid_delete BEFORE DELETE ON records "
+                f"WHEN OLD.id = {blocked.id} "
+                "BEGIN SELECT RAISE(FAIL, 'blocked row'); END"
+            )
+        assert main(["db-dedupe", "--db", str(target), "--discard"]) == 1
+        # The blocked row is still there; the command did not silently
+        # report the group as cleaned.
+        remaining = {row.id for row in rows(target)}
+        assert {survivor.id, blocked.id} <= remaining
 
 
 class TestCapture:
@@ -455,6 +494,32 @@ class TestCapture:
         row = rows(target)[0]
         assert (row.favourite, row.rating, row.tags) == (False, 0, "")
 
+    def test_a_demo_capture_with_no_explicit_db_never_touches_the_default(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An unnamed ``--db`` in ``--demo`` must resolve to memory.
+
+        Otherwise an invented sweep would land in the user's real,
+        persistent library the next time ``morphcli`` is run for real
+        against the same default path.
+        """
+        default = tmp_path / "default-library.db"
+        monkeypatch.setattr("emu.syxdb.default_path", lambda: str(default))
+        assert (
+            main(
+                [
+                    "--demo",
+                    "db-capture",
+                    "--region",
+                    "M-RAM",
+                    "--slot",
+                    "0",
+                ]
+            )
+            == 0
+        )
+        assert not default.exists()
+
     def test_a_bad_slot_is_refused_before_the_device(
         self, tmp_path: Path
     ) -> None:
@@ -475,6 +540,42 @@ class TestCapture:
             == 2  # noqa: PLR2004
         )
         assert not target.exists()
+
+
+class TestCapturePreflight:
+    def test_an_invalid_target_is_refused_before_any_device_connects(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A broken ``--db`` is refused before the device is even opened.
+
+        Previously the first thing to notice the broken file was
+        ``insert_record``, long after a real sweep had already read every
+        selected slot from the unit for nothing.
+        """
+        target = tmp_path / "broken.db"
+        target.write_text("not a database")
+
+        def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError(
+                "connected to a device before validating --db"
+            )
+
+        monkeypatch.setattr(bridge_mod.MorpheusBridge, "open", refuse)
+        monkeypatch.setattr(bridge_mod.MorpheusBridge, "connect", refuse)
+        code = main(
+            [
+                "--port",
+                "fake",
+                "db-capture",
+                "--db",
+                str(target),
+                "--region",
+                "M-RAM",
+                "--slot",
+                "0",
+            ]
+        )
+        assert code == 2  # noqa: PLR2004
 
 
 class TestOfflineCommandsOpenNoPort:
