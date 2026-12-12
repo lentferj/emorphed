@@ -18,10 +18,12 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
+from emorphed import dbcli
 from emu import backup as bk
 from emu import banks, config, dumps
 from emu import catalog as cat
@@ -447,11 +449,13 @@ def _cmd_backup(_device: Device | None, args: argparse.Namespace) -> None:
 def _offline(args: argparse.Namespace) -> bool:
     if args.command in OFFLINE:
         return True
+    if args.command.startswith("db-"):
+        return bool(args.command != "db-capture")
     is_backup_list = (
         args.command == "backup"
         and getattr(args, "backup_command", None) == "list"
     )
-    return is_backup_list
+    return bool(is_backup_list)
 
 
 OFFLINE = {"regions", "list", "read", "fav", "tags", "ports"}
@@ -530,6 +534,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("ports", help="MIDI ports on this host")
 
+    dbcli.register(sub)
+
     sp = sub.add_parser("backup", help="preset backups: list, save")
     bsub = sp.add_subparsers(dest="backup_command", required=True)
     bp = bsub.add_parser("list", help="backups on disk")
@@ -576,6 +582,12 @@ def main(argv: list[str] | None = None) -> int:
     # the low sixteen of them.
     if not 0 <= device_id <= 15:
         raise SystemExit("error: --device-id is 0-15 on a Morpheus")
+    if args.command.startswith("db-"):
+        try:
+            dbcli.preflight(args)
+        except dbcli.UsageError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return exc.status
 
     device: Device | None = None
     if not _offline(args):
@@ -629,14 +641,19 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 raise SystemExit(f"error: {exc}")
 
+    result: int | None = None
     try:
-        result = COMMANDS[args.command](device, args)
+        if args.command.startswith("db-"):
+            result = dbcli.run(args, device)
+        else:
+            result = COMMANDS[args.command](device, args)
     except (
         LookupError,
         TimeoutError,
         ValueError,
         RuntimeError,
         OSError,
+        sqlite3.Error,
     ) as exc:
         # OSError because `read` is the one command that opens a path the
         # user typed. Its whole pitch is telling them a file is damaged

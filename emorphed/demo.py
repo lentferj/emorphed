@@ -27,7 +27,7 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
-from emu import banks
+from emu import banks, records
 from emu import messages as m
 from emu import midimap as mm
 
@@ -253,14 +253,58 @@ class DemoDevice:
         self._tick()
         for region in self._regions(banks.Kind.PRESET):
             if region.first <= index <= region.last:
-                name = demo_name(region.id, index - region.first)
-                # 278 words, the real record length, so a caller that
-                # slices one gets the right shape
-                words = m.encode_name(name) + [0] * (278 - m.NAME_CHARS)
+                number = index - region.first
+                words = m.encode_name(demo_name(region.id, number))
+                # Non-name invented values, so demo presets are not all one
+                # sound differing only in their labels.
+                words.extend(
+                    (index * 197 + offset * 11) & 0x3FFF
+                    for offset in range(
+                        records.WORD_COUNT[banks.Kind.PRESET] - m.NAME_CHARS
+                    )
+                )
                 return words
         raise TimeoutError(
             f"no preset {index}: a request for a card region is ignored "
             f"outright when no card is fitted"
+        )
+
+    def read_hyperpreset(
+        self, index: int, *, timeout: float | None = None
+    ) -> list[int]:
+        """One hyperpreset, as 237 fourteen-bit words. Silent.
+
+        The first twelve words are the invented demo name. The rest are
+        deterministic invented values keyed by the index, so a hyperpreset
+        is not merely its name: two demo slots differ past the name too.
+        """
+        self._tick()
+        card = banks.region("H-CARD")
+        if not 0 <= index <= card.last:
+            raise m.ProtocolError(
+                f"hyperpreset {index} is outside 0-{card.last} "
+                f"(128 RAM + 128 card)"
+            )
+        if index >= card.first and not self.card:
+            raise TimeoutError(
+                f"hyperpreset {index}: no card fitted, so the request is "
+                f"ignored outright"
+            )
+        for region in self._regions(banks.Kind.HYPERPRESET):
+            if region.first <= index <= region.last:
+                number = index - region.first
+                words = m.encode_name(demo_name(region.id, number))
+                words.extend(
+                    (index * 131 + offset * 7) & 0x3FFF
+                    for offset in range(
+                        records.WORD_COUNT[banks.Kind.HYPERPRESET]
+                        - m.NAME_CHARS
+                    )
+                )
+                return words
+        raise TimeoutError(
+            f"no hyperpreset {index}: a request for a card region is "
+            f"ignored outright when no card is fitted"
         )
 
     # --- the one thing that makes a sound ----------------------------------

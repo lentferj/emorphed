@@ -44,7 +44,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from emu import banks
+from emu import banks, records
 from emu import config as cfg
 from emu import messages as m
 from emu import midimap as mm
@@ -217,7 +217,12 @@ class MorpheusBridge:
             pass
 
     def request(
-        self, outgoing: bytes, wanted: int, *, timeout: float | None = None
+        self,
+        outgoing: bytes,
+        wanted: int,
+        *,
+        timeout: float | None = None,
+        expected_number: int | None = None,
     ) -> m.Packet:
         """Send a request and wait for the reply that answers it.
 
@@ -225,7 +230,18 @@ class MorpheusBridge:
         by a soft thru -- which the sibling projects all met -- parses as
         a perfectly good E-mu message, and only the command tells the two
         apart.
+
+        A reply to one of the three numbered data commands (preset,
+        hyperpreset, midimap) is decoded from its whole frame *before*
+        :class:`emu.messages.Packet` drops the checksum and header. A
+        malformed or unsupported candidate raises
+        :class:`emu.messages.ProtocolError`; it is never returned as a
+        capture. ``expected_number`` rejects a late reply for another
+        index by skipping it inside the same deadline, not by restarting
+        the timeout. Commands that are not numbered records keep their
+        previous handling exactly.
         """
+        numbered = wanted in records.KIND_BY_COMMAND
         self._drain()
         self._out.send_message(list(outgoing))
         deadline = time.time() + (self.timeout if timeout is None else timeout)
@@ -238,6 +254,25 @@ class MorpheusBridge:
             if packet is None or packet.command != wanted:
                 continue
             if packet.device != self.device_id:
+                continue
+            if numbered:
+                decoded = records.decode_frame(message[0])
+                if decoded.category == records.RECORD:
+                    if decoded.record is None:  # pragma: no cover
+                        raise m.ProtocolError(
+                            "a record verdict carried no record"
+                        )
+                    if (
+                        expected_number is not None
+                        and decoded.record.index != expected_number
+                    ):
+                        continue
+                    return packet
+                if decoded.category in (
+                    records.MALFORMED,
+                    records.UNSUPPORTED,
+                ):
+                    raise m.ProtocolError(decoded.detail)
                 continue
             return packet
         raise TimeoutError(self._silence_means(wanted))
@@ -298,17 +333,46 @@ class MorpheusBridge:
     def read_preset(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:
-        """One preset, as fourteen-bit words. Silent."""
+        """One preset, as fourteen-bit words. Silent.
+
+        The whole reply frame is checked by :meth:`request` before its
+        checksum is discarded; a valid reply for another index is a late
+        reply and is skipped.
+        """
         packet = self.request(
             m.preset_request(index, device=self.device_id),
             m.Command.PRESET_DATA,
             timeout=timeout,
+            expected_number=index,
         )
         if packet.number != index:
             raise TimeoutError(
                 f"asked for preset {index} and got {packet.number}; a late "
                 f"reply to an earlier request"
             )
+        return packet.words()
+
+    def read_hyperpreset(
+        self, index: int, *, timeout: float | None = None
+    ) -> list[int]:
+        """One hyperpreset, as 237 fourteen-bit words. Silent.
+
+        Command ``0x44``/``0x45``. Indices 0-127 are RAM hyperpresets and
+        128-255 are card hyperpresets; the wire index is kind-specific,
+        exactly as :mod:`emu.banks` lays it out. A request for a card
+        hyperpreset with no card fitted is ignored outright by the unit,
+        which reads here as a timeout.
+        """
+        if not 0 <= index <= 255:  # noqa: PLR2004
+            raise m.ProtocolError(
+                f"hyperpreset {index} is outside 0-255 (128 RAM + 128 card)"
+            )
+        packet = self.request(
+            m.hyperpreset_request(index, device=self.device_id),
+            m.Command.HYPERPRESET_DATA,
+            timeout=timeout,
+            expected_number=index,
+        )
         return packet.words()
 
     #: Raised when a midimap dump comes back with fewer than 360 words.
@@ -336,11 +400,30 @@ class MorpheusBridge:
             raise m.ProtocolError(
                 f"midimap {index} is outside 0-31 (16 RAM + 16 card)"
             )
-        packet = self.request(
-            m.midimap_request(index, device=self.device_id),
-            m.Command.MIDIMAP_DATA,
-            timeout=BANK_TIMEOUT if timeout is None else timeout,
-        )
+        try:
+            packet = self.request(
+                m.midimap_request(index, device=self.device_id),
+                m.Command.MIDIMAP_DATA,
+                timeout=BANK_TIMEOUT if timeout is None else timeout,
+                expected_number=index,
+            )
+        except m.ProtocolError as exc:
+            # A numbered reply whose width is not the one this command
+            # has is the legacy "short dump" case. Keep its exception
+            # compatible, but say only what is known: a short frame has
+            # several possible meanings, and no card is one of them.
+            detail = str(exc)
+            if detail.startswith(f"a {banks.Kind.MIDIMAP} frame is"):
+                raise MorpheusBridge._ShortMidimapDump(
+                    f"midimap {index} did not come back as one whole "
+                    f"{records.FRAME_BYTES[banks.Kind.MIDIMAP]}-byte frame: "
+                    f"{detail}. For card midimaps (16-31) a short reply is "
+                    f"one possible meaning of no card fitted -- the unit "
+                    f"ignores such a request outright -- while a damaged "
+                    f"transfer is another possible meaning. This is not a "
+                    f"diagnosis."
+                ) from exc
+            raise
         if packet.number != index:
             raise TimeoutError(
                 f"asked for midimap {index} and got {packet.number}; a late "

@@ -145,6 +145,7 @@ KEY_HINTS = _view_key(
             "z undo",
             "Z undo all",
             "m midimap edit",
+            "L library",
             "w write gate",
         )
     )

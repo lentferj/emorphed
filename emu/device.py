@@ -62,6 +62,14 @@ class Device(Protocol):
         self, index: int, *, timeout: float | None = None
     ) -> list[int]: ...
 
+    def read_preset(
+        self, index: int, *, timeout: float | None = None
+    ) -> list[int]: ...
+
+    def read_hyperpreset(
+        self, index: int, *, timeout: float | None = None
+    ) -> list[int]: ...
+
     def write_parameter(
         self, param: int, value: int, *, timeout: float | None = None
     ) -> None: ...

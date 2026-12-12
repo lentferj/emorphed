@@ -231,6 +231,14 @@ tags, notes, search, device info. Morpheus-specific:
 
 ![Rating filter screen](docs/screenshots/rating-filter.png)
 
+- **A patch library.** `L` opens a computer-side library of native preset,
+  hyperpreset and midimap records in SQLite. `I` imports raw SysEx or `.sqs`
+  files through a keyboard picker, `c` silently reads the region that was
+  selected when the library opened, `D` reports or cleans duplicate groups,
+  and `E` erases a row. Ratings, tags, notes and favourites there are a
+  copy made at capture time, not a link to the slot store. There is no
+  send, preview or restore: `i`, `l`, `a` and `p` refuse. See
+  [`docs/LIBRARY.md`](docs/LIBRARY.md).
 - **Undo.** `z` reverses the last favourites/rating/tags/notes change, `Z` all
   of them, restoring previous values. The undo log is the favourites store's
   log, not a separate buffer. A whole-map write -- a store (`s`) or a reset
@@ -333,7 +341,7 @@ select on the unit (presets and hyperpresets; a midimap is made current
 over SysEx, behind a confirmation); `r` read names; `m` midimap edit;
 `w` write gate; `/` search; `[`/`]`/`c` channel; `d` device ID; `f`
 favourite; `v` favourites view; `t`/`n` tags/note; `*` rating; `V` rating
-filter; `z`/`Z` undo; `k` kind view; `S` scan; `i` device info; `?` help;
+filter; `z`/`Z` undo; `k` kind view; `L` sysex library; `S` scan; `i` device info; `?` help;
 `q` quit.
 
 ![Search screen](docs/screenshots/search.png)
@@ -358,11 +366,23 @@ morphcli fav [--add REGION:N] [--remove REGION:N] [--rate REGION:N 0-5] [--tags 
 morphcli tags
 morphcli backup list [--dir DIR] [--json]
 morphcli backup save {P-RAM,P-ROM,P-CARD} [--dir DIR] --yes
+morphcli db-import FILE... [--kind KIND] [--db PATH] [--dry-run] [policy]
+morphcli db-list [--kind KIND] [--order id|name|rating|added] [--db PATH]
+morphcli db-fav ID | db-rate ID 0-5 | db-tag ID TAGS | db-note ID TEXT [--db PATH]
+morphcli db-dedupe [--kind KIND] [--report | --discard] [--db PATH]
+morphcli db-capture --region REGION [--region REGION ...] [--slot N ...] [--db PATH] [policy]
 ```
 
 Global options go before the subcommand: `morphcli --demo ...`. `ports`,
 `regions`, `list`, `fav`, `tags`, `backup list` construct no bridge and open
-no port.
+no port, and so does every `db-*` command except `db-capture`.
+
+`--db PATH` for the library goes **after** the `db-*` subcommand (it is the
+shared family flag); the TUI's `--db` is an application option. The default
+is `sysex-library.db` beside the favourites store. A dry run and a report
+work on a read-only SQLite backup snapshot, so a listing cannot migrate or
+touch the user's library. Details and the supported file formats are in
+[`docs/LIBRARY.md`](docs/LIBRARY.md).
 
 ## Backups
 

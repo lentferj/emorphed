@@ -82,4 +82,14 @@ them.
 - **`BODY` decode: remains open.** The high-entropy payload has not been
   decoded; no decoder ships in emorphed. Decoding it once would serve
   rxved, kwsed, p2ked, x5ded, nanosyned, ensqsqed and this project alike.
-- Nothing in emorphed reads, writes or depends on `.sqs` files.
+- **One reader now uses the container.** `morphcli db-import FILE.sqs` and
+  the TUI's `I` pass the file to `vinsynlib.sysex`, then store only complete
+  native `F0`...`F7` frames found in it. That reads the container; it does
+  **not** decode MidiQuest-native bodies, which remain refused exactly as
+  above. A banked file whose every body is native raises the shared
+  `SqsUnsupported`; a listed-dialect container with no frames reads as
+  empty and is reported as "no usable records". The library's own
+  documentation is in [`LIBRARY.md`](LIBRARY.md).
+- `.sqs` structure in this file remains the authority for the container;
+  none of it changed with the library wave (2026-12-12), and no new file
+  samples or names were added.

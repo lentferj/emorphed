@@ -709,3 +709,65 @@ TestABoolIsNotANumber` (`:229-278`) walks every numeric loader and passes.
 The sibling-repo sweep (ensqsqed, kwsed, p2ked, x5ded, nanosyned, rxved)
 is out of this repository's scope (CLAUDE.md: do not edit siblings) and is
 left to those projects' own ledgers.
+
+## 25. The patch library: lossless import, checked reads, snapshot dry runs (2026-12-12)
+
+The shared `vinsynlib.syxdb` store gained its third adopter. The wave added
+`emu/records.py` (the native frame contract), `emu/codec.py`, `emu/syxdb.py`,
+an ordered importer, a device-only capture sweep, eight `db-*` commands and
+a thin screen over the shared browser. **No hardware was involved; every
+statement below is derived from source, the manual's transcription or a
+synthetic test.**
+
+Four decisions are worth recording because the first drafts got them wrong:
+
+1. **Never import through `dumps.Library`.** Its dictionaries key on
+   `(kind, index)`, so a file holding two complete frames for one slot keeps
+   only the last. The library importer walks frames in input order and hands
+   every occurrence to the duplicate policy. A repeated slot is not
+   corruption; two different bodies at one address are a fact about a file.
+2. **Raw `F0` scanning is not SMF support.** A Standard MIDI File writes
+   `F0`, a variable-length event size, the payload *without* its own `F7`,
+   and may continue across events. A 566-byte frame wrapped in an SMF event
+   is not found by the old scanner. `.mid`/`MThd` is refused with that
+   sentence instead of being silently mis-read.
+3. **Checksums must be checked before `Packet` strips them.**
+   `messages.parse` discards the numbered reply's checksum; a width check on
+   the body cannot prove transport integrity. `bridge.request` now decodes
+   the raw frame for the three record commands, skips a valid late reply
+   within the same deadline, refuses a malformed matching reply, and leaves
+   unnumbered replies exactly as they were. `read_midimap` re-raises a
+   wrong-width frame as its short-dump class, so "no card" stays one
+   possible meaning rather than a diagnosis.
+4. **A dry run must simulate its own inserts, on a snapshot.** Looking up
+   only against the original library misses a duplicate earlier in the same
+   file. Opening the real file through `SyxLibrary` can migrate it or enable
+   WAL, so reports and dry runs use `Connection.backup` from a `mode=ro`
+   source into a scratch file. Within that scratch store the same policy
+   walk runs; no count-only loop is involved.
+
+The capture screen is deliberately not a new UI framework. The shared
+`CaptureSource` seam is synchronous, while emorphed's rule is that workers
+do MIDI and the main thread does everything else. A one-shot
+`StagedCaptureSource` holds the worker's frozen result; the app owns the
+exchange claim, the progress modal and the cancel event; then the shared
+screen's own `action_capture` performs the policy walk and insert ledger on
+the main thread. Shutdown sets the cancel event before the existing
+five-second worker wait, because one checked read is bounded by the bridge
+timeout plus one gap.
+
+The codec is conservative on purpose. Only the twelve-word name field is
+masked for the sound digest; FX fields and hyperpreset/midimap references
+still count. There is no FX-only or remap tier, and the plan's wording says
+what that means: not that the unit cannot remap, only that this codec
+implements no such equivalence. The shared `full` tier can match renamed
+records with different full digests.
+
+Evidence status: observed locally in files -- native numbered frames carry
+data-format version `01` and the three exact widths; synthetic tests cover
+repeated indices, SMF refusal, checksum/width/version/product refusals,
+policy parity, snapshot immutability, thread separation, cancellation and
+borrowed/owned store lifetime. **Not observed:** whether captured bodies
+equal a real unit's stored data, whether `PRESET_GAP` is adequate for
+hyperpreset sweeps, and the unit's behaviour on versions other than `01`.
+Those are open in `TODO.md`.

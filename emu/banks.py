@@ -66,6 +66,7 @@ __all__ = [
     "bank_select_bank",
     "kinds_of",
     "region",
+    "region_for",
     "region_ids",
     "regions",
     "request_bank",
@@ -329,6 +330,26 @@ def region(region_id: str) -> Region:
 
 def region_ids(kind: str | None = None) -> list[str]:
     return [r.id for r in regions(kind)]
+
+
+def region_for(kind: str, index: int) -> Region:
+    """The region a kind-specific SysEx index falls in.
+
+    An explicit search, never arithmetic: a negative index, a bool (which
+    Python would otherwise accept as 0 or 1) or one past the last region is
+    a :class:`LookupError`. The caller that decoded an index off the wire
+    wants to know it was nonsense rather than filing the record under a
+    nearby region.
+    """
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise LookupError(f"{index!r} is not a SysEx index")
+    for entry in REGIONS:
+        if entry.kind == kind and entry.first <= index <= entry.last:
+            return entry
+    known = ", ".join(entry.id for entry in REGIONS if entry.kind == kind)
+    raise LookupError(
+        f"no {kind} region holds index {index}; have {known or 'none'}"
+    )
 
 
 def kinds_of() -> tuple[str, ...]:

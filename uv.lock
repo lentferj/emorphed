@@ -644,7 +644,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "python-rtmidi", specifier = ">=1.4" },
-    { name = "textual", specifier = ">=0.40" },
+    { name = "textual", specifier = ">=0.80" },
     { name = "vinsynlib", specifier = ">=0.6.0" },
 ]
 

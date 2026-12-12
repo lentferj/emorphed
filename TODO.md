@@ -6,6 +6,32 @@
 What is open. *How* anything was resolved goes in
 `docs/RESOLUTION_NOTES.md`.
 
+## Patch library wave, 2026-12-12
+
+**Status: synthetic only.** A computer-side patch library (import, capture,
+browse, annotations, duplicate clean-up) now ships through
+`vinsynlib.syxdb`; see `docs/LIBRARY.md`. Every test is synthetic and no
+unit was involved. Nothing in this wave sends, selects, previews or restores
+hardware.
+
+Open, and needing a human with a unit:
+
+- **Capture bodies against a real unit.** A capture validates framing,
+  exact width, seven-bit bytes and checksum. Whether a real unit's stored
+  bodies equal what a backup would hold is *transcribed and derived*, not
+  observed. One RAM preset, one hyperpreset and one stored midimap per
+  region, printed as byte/checksum counts, would close this.
+- **Pacing for hyperpreset and midimap sweeps.** `PRESET_GAP` remains a
+  guess made from the manual's advice about preset data in the other
+  direction. The library applies it conservatively to every kind; whether
+  it is enough (or too slow) is unmeasured.
+- **Data-format version `01`.** Native local dumps carry it and the library
+  stores only that version. The manual does not describe another; rejecting
+  other versions is a deliberate conservative choice, not an observed
+  refusal by the unit.
+- **SMF support.** Refused on purpose. A real event/VLQ/continuation parser
+  is not in this window and would need its own evidence.
+
 ## Status, 2026-09-20 (first session)
 
 Protocol transcribed from E-mu's specification and checked against 2752

@@ -66,6 +66,7 @@ from textual.widgets import DataTable, Header, Static
 from textual.worker import get_current_worker
 
 from emorphed import edit as edmod
+from emorphed.library_capture import CaptureProgressScreen
 from emorphed.midimapui import MidimapEditScreen
 from emorphed.scan import SCAN_OFFER, ScanOfferScreen, ScanScreen
 from emorphed.screens import (
@@ -76,13 +77,19 @@ from emorphed.screens import (
     PromptScreen,
     ReportScreen,
 )
+from emorphed.syxdblib import SlotNote, StagedCaptureSource
+from emorphed.syxdbui import EmuLibraryScreen
 from emorphed.text import literal
 from emu import backup as bkmod
 from emu import banks
+from emu import capture as capmod
 from emu import catalog as cat
+from emu import config as cfgmod
+from emu import favorites as favmod
 from emu import livenames as _livenames
 from emu import messages as msg
 from emu import midimap as mm
+from emu import syxdb as libdb
 from emu.config import UNSET
 from emu.device import Device
 from emu.favorites import Favorite, Favorites
@@ -90,6 +97,7 @@ from vinsynlib.build import build_of
 from vinsynlib.cli import add_common_arguments, make_parser, validate_common
 from vinsynlib.keys import wrap_blocks as _wrap_blocks
 from vinsynlib.ui.confirm import ConfirmScreen
+from vinsynlib.ui.library import CaptureItem
 from vinsynlib.ui.modals import RatingFilter, RatingFilterScreen
 from vinsynlib.ui.work import QUIET_BRIDGE_ERRORS, BusyGate, close_when_idle
 from vinsynlib.undo import Record, UndoLog
@@ -299,6 +307,7 @@ class EmorphedApp(App[None]):
         Binding("tab", "switch_pane", "Switch pane"),
         Binding("q", "quit", "Quit"),
         Binding("k", "cycle_kind", "Kind view"),
+        Binding("L", "open_library", "Library"),
     ]
 
     def __init__(  # noqa: PLR0913, PLR0915
@@ -313,6 +322,8 @@ class EmorphedApp(App[None]):
         offer_scan: bool = False,
         allow_write: bool = False,
         verify_catalog_at_startup: bool = False,
+        library_path: str | None = None,
+        library_store: Any = None,
     ) -> None:
         super().__init__()
         #: Everything ``z`` can reverse, in the order it happened. Made
@@ -346,6 +357,17 @@ class EmorphedApp(App[None]):
         #: window; this corrects it from the unit. Off by default so a test
         #: never starts a background read it did not ask for.
         self._verify_catalog_at_startup = verify_catalog_at_startup
+        #: The sysex library: an injected store is borrowed and never
+        #: closed here; one this app opens is owned and closed at exit.
+        self._library_store = library_store
+        self._library_path = library_path
+        self._library_owned = False
+        self._library_shut = False
+        self._library_screen: EmuLibraryScreen | None = None
+        self._library_source: StagedCaptureSource | None = None
+        self._library_selection: tuple[banks.Slot, ...] | None = None
+        self._library_token: object | None = None
+        self._capture_cancels: set[threading.Event] = set()
         #: The currently open midimap editor screen, if any.
         self._edit_screen: MidimapEditScreen | None = None
         #: Whether a midimap backup has succeeded this session.
@@ -490,8 +512,16 @@ class EmorphedApp(App[None]):
         return True
 
     def close(self) -> None:
-        """Wait for workers, then close the device (force-close on timeout)."""
+        """Cancel library capture, wait for workers, then close the device.
+
+        The cancellation event is set **before** the wait: one in-flight
+        checked read is bounded by the bridge timeout plus one gap, which
+        fits the existing five-second wait, so the force-close below is not
+        reached in the normal case.
+        """
+        self._cancel_library_captures()
         self._wait_for_active_workers(5.0)
+        self.close_library()
         device = getattr(self, "device", None)
         if device is not None and hasattr(device, "close"):
             with contextlib.suppress(Exception):
@@ -500,6 +530,339 @@ class EmorphedApp(App[None]):
     def action_toggle_write_gate(self) -> None:
         self._gate.toggle()
         self.notify_status(self._gate.describe())
+
+    # --- the sysex library --------------------------------------------------
+
+    def _ensure_library(self) -> Any:
+        """Open the library once, or return the cached store.
+
+        A demo app with no explicit ``--db`` gets a throwaway store: invented
+        captures must never populate the user's persistent library by
+        accident. An explicit path is intentional even in demo.
+        """
+        if self._library_store is not None:
+            return self._library_store
+        path = self._library_path
+        if path is None and self._demo:
+            path = ":memory:"
+        self._library_store = libdb.store(path)
+        self._library_owned = True
+        return self._library_store
+
+    def close_library(self) -> None:
+        """Close the store only when this app opened it; safe to call twice."""
+        if self._library_shut:
+            return
+        if self._library_owned and self._library_store is not None:
+            with contextlib.suppress(Exception):
+                self._library_store.close()
+        self._library_shut = True
+
+    def action_open_library(self) -> None:
+        """Open the shared library screen on the region selected now."""
+        if self._library_screen is not None:
+            self.notify_status("library already open", refused=True)
+            return
+        if self._busy:
+            self.notify_status("busy", refused=True)
+            return
+        try:
+            region = banks.region(self._current_bank)
+            store = self._ensure_library()
+        except Exception as exc:
+            self.notify_status(f"library: {exc}", refused=True)
+            return
+        source = StagedCaptureSource(region.id)
+        screen = EmuLibraryScreen(
+            store,
+            favorites=favmod,
+            write_gate=self._gate,
+            capture_source=source,
+            ui_state_settings=cfgmod.settings(),
+            ui_state_path=self._config_path,
+            import_settings=cfgmod.settings(),
+            import_path=self._config_path,
+            region_id=region.id,
+        )
+        self._library_source = source
+        self._library_selection = tuple(banks.slots(region.id))
+        self._library_screen = screen
+        self.push_screen(screen, self._library_closed)
+        self.notify_status(
+            f"library: {store.count()} record(s); capture reads {region.id}"
+        )
+
+    def _library_closed(self, _result: Any = None) -> None:
+        self._library_screen = None
+        self._library_source = None
+        self._library_selection = None
+
+    def _snapshot_notes(self) -> dict[tuple[str, int], SlotNote]:
+        """Copy the slot annotations now, on the main thread."""
+        if self.favorites is None:
+            return {}
+        notes: dict[tuple[str, int], SlotNote] = {}
+        for entry in self.favorites.all():
+            notes[(entry.bank_id, entry.number)] = SlotNote(
+                favourite=True,
+                rating=entry.rating,
+                tags=entry.tags,
+                note=entry.note,
+            )
+        for entry in self.favorites.dormant():
+            notes.setdefault(
+                (entry.bank_id, entry.number),
+                SlotNote(
+                    favourite=False,
+                    rating=entry.rating,
+                    tags=entry.tags,
+                    note=entry.note,
+                ),
+            )
+        return notes
+
+    def _say_on(self, screen: Any, message: str, *, refused: bool) -> None:
+        say = getattr(screen, "say", None)
+        if say is None:
+            self.notify_status(message, refused=refused)
+            return
+        with contextlib.suppress(Exception):
+            say(message, refused=refused)
+
+    def request_library_capture(self, screen: EmuLibraryScreen) -> None:
+        """Claim the exchange and start a silent sweep in a worker."""
+        if self._library_screen is not screen:
+            self._say_on(
+                screen, "this library is no longer the open one", refused=True
+            )
+            return
+        if self._library_selection is None:
+            self._say_on(
+                screen, "no region was frozen to capture", refused=True
+            )
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        try:
+            notes = self._snapshot_notes()
+        except Exception as exc:
+            self._say_on(
+                screen, f"cannot read slot annotations: {exc}", refused=True
+            )
+            return
+        if not self._exchange.acquire(blocking=False):
+            self._say_on(screen, "busy", refused=True)
+            return
+        progress = CaptureProgressScreen(
+            self._library_selection[0].region.label,
+            len(self._library_selection),
+        )
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._library_token = None
+            self._exchange.release()
+            raise
+        self.call_after_refresh(
+            self._start_library_capture,
+            screen,
+            self._library_selection,
+            notes,
+            progress,
+            token,
+        )
+
+    def _start_library_capture(
+        self,
+        screen: EmuLibraryScreen,
+        selection: tuple[banks.Slot, ...],
+        notes: dict[tuple[str, int], SlotNote],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        if token is not self._library_token:
+            return
+        worker = self._library_capture_worker(
+            screen, selection, notes, progress, token
+        )
+        self._active_workers.add(id(worker))
+        # A demo sweep can finish before this line runs; the worker's own
+        # ``finally`` may already have discarded an id that was not there
+        # yet, so a finished worker is removed here too.
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _library_capture_worker(
+        self,
+        screen: EmuLibraryScreen,
+        selection: tuple[banks.Slot, ...],
+        notes: dict[tuple[str, int], SlotNote],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        """**MIDI only.** The screen and database wait on the main thread."""
+        outcome: capmod.CaptureOutcome | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                outcome = capmod.capture(
+                    self.device,
+                    selection,
+                    cancel=progress.cancel,
+                    progress=lambda slot, done, total: self.call_from_thread(
+                        progress.update_progress, done
+                    ),
+                )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            try:
+                self._active_workers.discard(id(get_current_worker()))
+            except Exception:  # noqa: S110
+                pass
+        if failure is not None:
+            self.call_from_thread(
+                self._library_capture_failed,
+                screen,
+                progress,
+                token,
+                str(failure),
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_library_capture,
+                screen,
+                progress,
+                outcome,
+                notes,
+                token,
+            )
+
+    def _retire_capture(
+        self, progress: CaptureProgressScreen, token: object
+    ) -> bool:
+        """Whether this completion still owns the run; release it if so."""
+        if token is not self._library_token:
+            return False
+        self._library_token = None
+        self._capture_cancels.discard(progress.cancel)
+        with contextlib.suppress(Exception):
+            if self.screen is progress:
+                self.pop_screen()
+        return True
+
+    def _library_capture_failed(
+        self,
+        screen: EmuLibraryScreen,
+        progress: CaptureProgressScreen,
+        token: object,
+        message: str,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        self._say_on(screen, f"capture failed: {message}", refused=True)
+
+    def _finish_library_capture(
+        self,
+        screen: EmuLibraryScreen,
+        progress: CaptureProgressScreen,
+        outcome: capmod.CaptureOutcome,
+        notes: dict[tuple[str, int], SlotNote],
+        token: object,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        if outcome.cancelled:
+            self._say_on(
+                screen,
+                f"capture cancelled after {outcome.attempted}/"
+                f"{outcome.planned} request(s); nothing stored",
+                refused=True,
+            )
+            return
+        if not outcome.records:
+            self._say_on(
+                screen,
+                f"nothing captured; {len(outcome.failures)} slot(s) failed",
+                refused=True,
+            )
+            return
+        if outcome.failures or outcome.unattempted:
+            text = (
+                f"{len(outcome.records)} captured, "
+                f"{len(outcome.failures)} failed, "
+                f"{len(outcome.unattempted)} unattempted. "
+                f"Import the captured valid subset?"
+            )
+            self.push_screen(
+                ConfirmScreen(text),
+                lambda yes: (
+                    self._commit_library_capture(screen, outcome, notes)
+                    if yes
+                    else self._say_on(
+                        screen,
+                        "capture discarded; nothing stored",
+                        refused=True,
+                    )
+                ),
+            )
+            return
+        self._commit_library_capture(screen, outcome, notes)
+
+    def _commit_library_capture(
+        self,
+        screen: EmuLibraryScreen,
+        outcome: capmod.CaptureOutcome,
+        notes: dict[tuple[str, int], SlotNote],
+    ) -> None:
+        if self._library_screen is not screen or self._library_source is None:
+            return
+        items: list[CaptureItem] = []
+        for captured in outcome.records:
+            key = (captured.slot.region.id, captured.slot.number)
+            note = notes.get(key, SlotNote())
+            name = libdb.CODEC.name(captured.body, captured.slot.kind).rstrip()
+            items.append(
+                CaptureItem(
+                    slot=captured.slot.index,
+                    name=name,
+                    record=captured.body,
+                    kind=captured.slot.kind,
+                    favourite=note.favourite,
+                    rating=note.rating,
+                    tags=note.tags,
+                    note=note.note,
+                    source_label=captured.slot.region.id,
+                )
+            )
+        failures: list[tuple[int, str]] = [
+            (failure.slot.index, str(failure.reason))
+            for failure in outcome.failures
+        ]
+        failures.extend(
+            (slot.index, "not attempted: the sweep stopped")
+            for slot in outcome.unattempted
+        )
+        busy = screen.refuse_if_busy()
+        if busy is not None:
+            self._say_on(screen, busy, refused=True)
+            return
+        self._library_source.stage(items, failures)
+        screen.capture_staged()
+        # The shared walk has copied the items into its own rows; a second
+        # ``c`` must not re-insert the same sweep.
+        self._library_source.clear()
+
+    def _cancel_library_captures(self) -> None:
+        for cancel in list(self._capture_cancels):
+            cancel.set()
 
     def action_midimap_edit(self) -> None:
         """Read the current midimap in a worker, then open the editor."""
@@ -2964,6 +3327,9 @@ class EmorphedApp(App[None]):
         )
 
     async def action_quit(self) -> None:
+        # Ask a library sweep to stop before the wait: one checked read is
+        # bounded by the bridge timeout, which fits inside the deadline.
+        self._cancel_library_captures()
         # Give in-flight workers a chance to finish before the app exits;
         # main() force-closes the device if any are still running after
         # the timeout.
@@ -3020,6 +3386,7 @@ Keys
   V         rating filter
   z Z       undo / undo all
   k         kind view
+  L         sysex library: import, capture, annotate
   S         scan names
   i         what the unit says it is
   q         quit
@@ -3086,6 +3453,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="where names read from the unit are kept between runs "
         "(default: beside the favourites database)",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        metavar="PATH",
+        help="the sysex library file (default: beside the favourites "
+        "database; a demo with no path uses memory)",
     )
     return parser
 
@@ -3193,10 +3567,12 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0915, PLR0912, C901
         offer_scan=not args.demo,
         allow_write=args.allow_write,
         verify_catalog_at_startup=not args.demo,
+        library_path=getattr(args, "db", None),
     )
     try:
         app.run()
     finally:
+        app.close_library()
         store.close()
         emptied = app._wait_for_active_workers(5.0)
         with close_when_idle(device, gate=app._busy_gate):
