@@ -21,6 +21,7 @@ from emorphed.demo import DemoDevice
 from emorphed.syxdbui import EmuLibraryScreen
 from emu import banks
 from emu import config as cfgmod
+from emu import favorites as favmod
 from emu import syxdb as libdb
 from vinsynlib.ui.modals import ChoiceScreen
 
@@ -193,6 +194,38 @@ class TestCapture:
                 assert {row.source_label for row in got} == {"M-RAM"}
                 assert app.screen is screen
         finally:
+            store.close()
+
+    async def test_a_demo_without_explicit_favourites_copies_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("emu.capture.PRESET_GAP", 0.0)
+        favourites = favmod.Favorites(str(tmp_path / "fav.db"))
+        try:
+            favourites.add("M-RAM", 0, name="real", rating=5, tags="t")
+        finally:
+            favourites.close()
+        opened = favmod.Favorites(str(tmp_path / "fav.db"))
+        store = libdb.store(":memory:")
+        app = _app(
+            favorites=opened,
+            favorites_explicit=False,
+            library_store=store,
+        )
+        try:
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot, region="M-RAM")
+                await pilot.press("c")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ChoiceScreen)
+                )
+                await pilot.press("down", "enter")
+                await _until(pilot, lambda: store.count() == 16)  # noqa: PLR2004
+                got = store.list_records(kind="midimap")
+                assert {row.rating for row in got} == {0}
+                assert not any(row.favourite for row in got)
+        finally:
+            opened.close()
             store.close()
 
     async def test_cancel_stores_nothing(

@@ -26,7 +26,9 @@ favourites file, not the library.
 
 A demo run with no explicit `--db` uses an in-memory library, so invented
 captures cannot populate the real one. An explicit path is intentional even
-in demo, and captured rows keep their device provenance.
+in demo, and captured rows keep their device provenance. Likewise, a demo
+capture with no explicit `--favorites` copies **no** slot annotations, so
+invented demo rows cannot inherit the user's real ratings and tags.
 
 ## Kinds and record sizes
 

@@ -594,7 +594,11 @@ def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
         print("error: capture needs a device (or --demo)", file=sys.stderr)
         return 1
     selected = cap.selection(args.region, args.slot or ())
-    notes = _slot_notes(getattr(args, "favorites", None))
+    if args.demo and getattr(args, "favorites", None) is None:
+        # A demo sweep must not copy the user's real slot annotations.
+        notes: dict[tuple[str, int], SlotNote] = {}
+    else:
+        notes = _slot_notes(getattr(args, "favorites", None))
     label = ", ".join(sorted({slot.region.id for slot in selected}))
 
     def progress(slot: banks.Slot, done: int, total: int) -> None:

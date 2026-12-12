@@ -426,6 +426,35 @@ class TestCapture:
             "y",
         )
 
+    def test_a_demo_without_an_explicit_favourites_file_copies_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        default = tmp_path / "default-favorites.db"
+        annotated = favmod.Favorites(str(default))
+        try:
+            annotated.add("M-RAM", 0, name="real", rating=5, tags="t")
+        finally:
+            annotated.close()
+        monkeypatch.setattr("emu.favorites.default_path", lambda: str(default))
+        target = tmp_path / "lib.db"
+        assert (
+            main(
+                [
+                    "--demo",
+                    "db-capture",
+                    "--db",
+                    str(target),
+                    "--region",
+                    "M-RAM",
+                    "--slot",
+                    "0",
+                ]
+            )
+            == 0
+        )
+        row = rows(target)[0]
+        assert (row.favourite, row.rating, row.tags) == (False, 0, "")
+
     def test_a_bad_slot_is_refused_before_the_device(
         self, tmp_path: Path
     ) -> None:

@@ -324,6 +324,7 @@ class EmorphedApp(App[None]):
         verify_catalog_at_startup: bool = False,
         library_path: str | None = None,
         library_store: Any = None,
+        favorites_explicit: bool = True,
     ) -> None:
         super().__init__()
         #: Everything ``z`` can reverse, in the order it happened. Made
@@ -366,6 +367,9 @@ class EmorphedApp(App[None]):
         self._library_screen: EmuLibraryScreen | None = None
         self._library_source: StagedCaptureSource | None = None
         self._library_selection: tuple[banks.Slot, ...] | None = None
+        #: Whether the favourites store was named explicitly. A demo run
+        #: with only the default store must not copy real annotations.
+        self._favorites_explicit = favorites_explicit
         self._library_token: object | None = None
         self._capture_cancels: set[threading.Event] = set()
         #: The currently open midimap editor screen, if any.
@@ -599,7 +603,9 @@ class EmorphedApp(App[None]):
 
     def _snapshot_notes(self) -> dict[tuple[str, int], SlotNote]:
         """Copy the slot annotations now, on the main thread."""
-        if self.favorites is None:
+        if self.favorites is None or (
+            self._demo and not self._favorites_explicit
+        ):
             return {}
         notes: dict[tuple[str, int], SlotNote] = {}
         for entry in self.favorites.all():
@@ -3568,6 +3574,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0915, PLR0912, C901
         allow_write=args.allow_write,
         verify_catalog_at_startup=not args.demo,
         library_path=getattr(args, "db", None),
+        favorites_explicit=(not args.demo or args.favorites is not None),
     )
     try:
         app.run()
