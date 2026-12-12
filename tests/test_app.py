@@ -1745,9 +1745,13 @@ class TestTheLegendCap:
             assert lines[-1].endswith(KeyHints.MORE)
             # The cut lands on a hint boundary: what follows the last
             # separator is a whole hint, not the front of the next one.
+            # 0.6.0 packs whole hints beside the pointer and, when none
+            # fit, renders the pointer on its own -- that empty body is
+            # still a boundary, so it is allowed here.
             body = lines[-1][: -len(KeyHints.MORE)].rstrip()
-            last = body.rsplit(LEGEND_SEPARATOR, 1)[-1].strip()
-            assert last in KEY_HINTS
+            if body:
+                last = body.rsplit(LEGEND_SEPARATOR, 1)[-1].strip()
+                assert last in KEY_HINTS
 
 
 class TestTheStorePersists:

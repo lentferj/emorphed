@@ -35,13 +35,14 @@ import sys
 
 #: The minimum that has the API this project was written against.
 #:
-#: ``0.4.2`` is what emorphed asks features from: ``build.build_of`` for the
-#: about line, the ``ui.report.ReportScreen`` frame; the undo seam's
-#: ``plan``/``settle`` needs 0.4.1 or newer. The gate stays stdlib-only.
-MINIMUM = (0, 4, 2)
+#: ``0.6.0`` is what emorphed is developed against. It carries the 0.4.2
+#: surface: ``build.build_of`` for the about line and the
+#: ``ui.report.ReportScreen`` frame; the undo seam's ``plan``/``settle``
+#: arrived in 0.4.1. The gate stays stdlib-only.
+MINIMUM = (0, 6, 0)
 
 #: Where to get it; on PyPI since 0.2.0.
-SOURCE = "vinsynlib>=0.4.2"
+SOURCE = "vinsynlib>=0.6.0"
 
 
 def _release_parts(version: str, width: int) -> tuple[int, ...] | None:
