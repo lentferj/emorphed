@@ -645,7 +645,7 @@ dev = [
 requires-dist = [
     { name = "python-rtmidi", specifier = ">=1.4" },
     { name = "textual", specifier = ">=0.80" },
-    { name = "vinsynlib", specifier = ">=0.6.0" },
+    { name = "vinsynlib", specifier = ">=0.6.1" },
 ]
 
 [package.metadata.requires-dev]
@@ -1609,11 +1609,11 @@ wheels = [
 
 [[package]]
 name = "vinsynlib"
-version = "0.6.0"
+version = "0.6.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/85/c5/937449e49125b26e7bf231742dbd65475380e9c4947ac5e03e4b49e13fc8/vinsynlib-0.6.0.tar.gz", hash = "sha256:fd7f40c380fcbec20fdf03b5ce375600ee18731952af059d7c1787156bc09952", size = 352861, upload-time = "2026-12-11T19:22:44.967Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/46/b9fb946c78a99a62ac58f09e52e9dba23a08408bf99abc9629141f08b6e6/vinsynlib-0.6.1.tar.gz", hash = "sha256:1b49e359fe21df278095c429f969e701bfb48e0620bcee056cadbaa144dfaa38", size = 353495, upload-time = "2026-12-13T21:09:29.575Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4e/89/a2cbf14dc230031b5fc2d5628640bf81d715c2486318f73e92be03b9e1e7/vinsynlib-0.6.0-py3-none-any.whl", hash = "sha256:6a01a0071dd650ff54d1799da068862d50d4f79cd514eec9b8c5a06be3b4a4db", size = 174233, upload-time = "2026-12-11T19:22:43.812Z" },
+    { url = "https://files.pythonhosted.org/packages/0e/fd/9911aa6002c40afba09c6e223681fea7fcba4fdf8827516df7e5c48df3ae/vinsynlib-0.6.1-py3-none-any.whl", hash = "sha256:17d99a0deac38009994a3dcb4650594952c14b3fdb61b96a4c3839fc12b39096", size = 174979, upload-time = "2026-12-13T21:09:28.054Z" },
 ]
 
 [[package]]
