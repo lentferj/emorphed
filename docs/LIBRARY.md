@@ -5,13 +5,16 @@
 
 A computer-side library of Morpheus preset, hyperpreset and midimap
 **records**, stored in SQLite through `vinsynlib.syxdb`. It is not a
-hardware librarian: it never sends a record back, never selects a sound and
-never restores a unit. What it does store, it can browse, search, annotate,
+hardware librarian: it never selects a sound and never restores a whole bank
+to a unit. It writes the instrument in two fenced ways only: the send
+replaces RAM presets (see "Sending to the unit"), and a preview loads one preset into the
+live edit buffer and puts the buffer back when the library closes (see
+"Previewing"). What it does store, it can browse, search, annotate,
 deduplicate and erase.
 
-"Read-only" elsewhere in this project means **no instrument writes**. The
-library itself is a normal database: importing, capturing, rating, tagging
-and cleaning duplicates all write to it.
+"Read-only" elsewhere in this project means **no instrument writes** outside
+those two. The library itself is a normal database: importing, capturing,
+rating, tagging and cleaning duplicates all write to it.
 
 ## Where it lives
 
@@ -112,15 +115,86 @@ and it is fenced the way the midimap store is:
 The send writes the rows the library holds, one body at a time; there is no
 whole-bank restore and no preset export.
 
+`db-file-send FILE` is the same send without the library step: it reads a
+`.syx`, `.sqs` or `.mid`, keeps the preset records (naming how many other
+records it skipped), and plans each one at the slot the file gave it. A
+record whose provenance is ROM or the card is refused; `--slot N` places
+the file's presets in RAM from slot N instead, which is how a ROM-sourced
+dump is copied onto a RAM slot. Every fence above applies unchanged --
+whole-selection plan, safety copy per target, read-back, `--yes` (or
+`--dry-run`).
+
+## Previewing
+
+`l` (preview) loads the preset row under the cursor into the unit's **live
+preset edit buffer** and reads every word back. It is a preview, not a
+send: nothing is stored, no stored slot changes and no Program Change is
+sent.
+
+- **Edit-buffer parameters, not a dump.** The load writes the preset's 278
+  words to parameters **8192-8469** (manual p.250; Preset Data's base is
+  8192, p.229) with Parameter Data, and reads them back with Parameter
+  Requests (frame layouts p.234). Parameter Data carries no
+  acknowledgement, so the unit's read-back is the only evidence accepted.
+  A preview whose read-back agrees is **verified**; a differing word is a
+  **mismatch**, named by offset.
+- **Presets only in this iteration.** Hyperpreset preview (parameters
+  8704-8940) and midimap preview (the 2048-2407 scratch map) are refused
+  with a sentence. The midimap is a special case: it is not an audible
+  object -- loading it reroutes channels -- so it is deferred with the
+  hyperpreset rather than previewed.
+- **The cost.** One preview is **278 parameter writes**, which get no
+  reply, **plus 278 reads**, each a round trip. The pacing constant between
+  writes is a guess pending the bench; the interface does not present it as
+  a measurement. A unit that does not answer is found by one timeout: the
+  reads start with a single parameter and stop at the first silent batch.
+- **Snapshot and restore.** Before the first preview of a session, the
+  whole edit buffer is read and its words are written into
+  `backups/safety/pre-library-preview-*`. A failed snapshot or a failed
+  safety copy refuses the preview (**nothing was written**). The session
+  restores the snapshot when the library closes, and that restore is itself
+  read back. The restore is a write, so a locked gate refuses it and the
+  status says the buffer was **not** restored. A busy exchange or a failed
+  read-back defers it as well: the session keeps the original words,
+  reopening the library reuses them, and the next close retries. Quitting
+  restores as well, even with the library open: it is the same gated write,
+  read back. If it cannot run -- the gate is locked, the unit is busy, or
+  the read-back disagrees -- the application prints one line to stderr after
+  the screen closes, saying the buffer was **not** restored and naming the
+  safety copy that holds the original words.
+- **The gate.** `w` must be armed. The application checks the gate and the
+  preview adapter checks it again; a locked gate refuses before a byte is
+  sent. `p` (auto-play) toggles whether a **verified** load is auditioned.
+  The audition plays notes `(60, 64, 67, 72)` at velocity 96, a 0.15 s hold
+  and a 0.02 s gap, with an explicit note-off per note and CC 123 (All
+  Notes Off) in a `finally`. The verdict's `played` flag says whether it
+  happened; a failed audition is a note on a verified load, not a failure.
+- **`a` (auto-preview) stays refused.** It would send MIDI on cursor
+  movement, which the cursor-silence contract forbids. See TODO item 11.
+- **Compare Mode.** Master parameter **326** (manual p.250) is read once;
+  when it is On, a verified verdict carries the warning that SysEx edits
+  may not be heard outside the Preset menu. The read is advisory: a refused
+  read is treated as "off".
+- **Unverified on hardware.** The preview is transcribed from the manual and
+  exercised by synthetic tests. The bench tool `tools/bench_preview.py`
+  (human-run; refuses without `--yes`) takes a snapshot, loads one record,
+  reads it back, optionally auditions it, restores the snapshot and prints
+  timing. **No agent runs it**, and until it does, nothing here is a
+  hardware result (TODO item 12).
+
 ## Files that can be imported
 
 - raw native SysEx streams, including concatenated dumps and repeated
   slot numbers -- every occurrence is kept until the duplicate policy runs;
 - MidiQuest/SoundQuest `.sqs` containers whose bodies carry extractable
   native frames, through `vinsynlib.sysex`;
-- **not** Standard MIDI Files. An SMF carries a variable-length event size
-  after `F0` and may split a message across events; raw scanning would
-  manufacture records. Export raw SysEx instead.
+- Standard MIDI Files (`.mid`, `.midi`), through `emu/smf.py`. An SMF is
+  walked event by event -- never scanned for `F0` ... `F7` -- because a
+  SysEx event carries a variable-length size, may be continued by a
+  following `F7` event and may sit inside an `F7` escape event. Its SysEx
+  is then read by the same splitter a raw stream gets. Notes, meta events
+  and running status are stepped over; a truncated track or an unterminated
+  SysEx is reported and the frames before it are kept.
 
 An unsupported or damaged frame is named in the report with its location.
 Valid records in a partly damaged file may still be imported; the CLI
@@ -138,6 +212,7 @@ morphcli db-note ID TEXT [--db PATH]
 morphcli db-dedupe [--kind KIND] [--report | --discard] [--db PATH]
 morphcli db-capture --region REGION [--region REGION ...] [--slot N ...] [--db PATH] [policy]
 morphcli db-send [--kind KIND] [--source-label REGION] [--db PATH] [selection] [--dry-run | --yes]
+morphcli db-file-send FILE [--slot N] [--dry-run | --yes]
 ```
 
 Policies are the family's: nothing means ask per duplicate (the CLI
@@ -156,8 +231,9 @@ annotations into the survivor and deletes the row. It is not the main
 browser's undo log, and it never changes the surviving record bytes.
 
 Offline `db-*` commands never create a bridge or enumerate MIDI ports, even
-if `--scan` is on the command line. `db-capture` and a live `db-send` are the
-ones that connect; `db-send --dry-run` prints the plan and opens nothing.
+if `--scan` is on the command line. `db-capture` and a live `db-send` or
+`db-file-send` are the ones that connect; a `--dry-run` prints the plan and
+opens nothing.
 
 Exit status: `0` completed, `1` an operational/partial failure, `2` a usage
 mistake refused before MIDI or a library write.
@@ -168,10 +244,20 @@ mistake refused before MIDI or a library write.
 through a keyboard file picker, `c` captures, `D` reports/cleans duplicates,
 `E` erases a row. Search, ratings, tags, notes and favourites are the shared
 screen's. `i` sends the visible rows to the unit's RAM presets behind the
-gate, a confirmation, a safety copy and a read-back (above); `l` (preview),
-`a` (auto-preview) and `p` (auto-play) are refused plainly: this build has no
-previewer or audition path, and arming a toggle that does nothing would be a
-lie.
+gate, a confirmation, a safety copy and a read-back (above); `l` previews
+the preset row under the cursor in the edit buffer (above), and `p` toggles
+auto-play so a verified load is auditioned. `a` (auto-preview) stays refused
+because it would send MIDI on cursor movement, against the cursor-silence
+contract (TODO item 11).
+
+Every import and every capture closes with a **report modal**, not a status
+line: the run's counts, then every skipped program by kind, slot, name and
+reason ("100% duplicate (sound and FX identical)", "discarded at prompt").
+`esc`/`q` closes it. A run that skipped nothing still reports -- the counts
+and no list -- so the pop-up is a surface you can rely on rather than one
+that appears only when something happened. The report comes from the shared
+walk's own ledger through the `report_import_run` hook (vinsynlib 0.6.1), so
+the policy engine and the insert chain are not duplicated.
 
 The capture modal owns the keyboard while it is open: `esc`/`q` ask to stop
 after the request in flight, and no key reaches the preset browser
@@ -187,7 +273,7 @@ instrument and not an export of original input files.
 
 ## What is deliberately not here
 
-Audition/preview, `.mid` decoding, Proteus conversion, MidiQuest-native body
-decoding, bank building, dependency relocation and preset export. Original
-input files are untouched; keep them. A whole-bank restore is not offered:
-the send writes one body per row, and only to RAM.
+Proteus conversion, MidiQuest-native body decoding, bank building,
+dependency relocation and preset export. Original input files are
+untouched; keep them. A whole-bank restore is not offered: the send writes
+one body per row, and only to RAM.

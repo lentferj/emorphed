@@ -238,8 +238,10 @@ tags, notes, search, device info. Morpheus-specific:
   and `E` erases a row. Ratings, tags, notes and favourites there are a
   copy made at capture time, not a link to the slot store. `i` sends the
   visible preset rows back to the unit's RAM presets, behind the write gate,
-  a safety copy and a read-back (see below); preview and audition -- `l`,
-  `a`, `p` -- refuse. See [`docs/LIBRARY.md`](docs/LIBRARY.md).
+  a safety copy and a read-back (see below); `l` previews a preset in the
+  unit's edit buffer and reads it back, and `p` toggles auto-play to audition
+  a verified load. `a` (auto-preview) stays refused: it would send MIDI on
+  cursor movement. See [`docs/LIBRARY.md`](docs/LIBRARY.md).
 - **Undo.** `z` reverses the last favourites/rating/tags/notes change, `Z` all
   of them, restoring previous values. The undo log is the favourites store's
   log, not a separate buffer. A whole-map write -- a store (`s`) or a reset
@@ -342,8 +344,8 @@ select on the unit (presets and hyperpresets; a midimap is made current
 over SysEx, behind a confirmation); `r` read names; `m` midimap edit;
 `w` write gate; `/` search; `[`/`]`/`c` channel; `d` device ID; `f`
 favourite; `v` favourites view; `t`/`n` tags/note; `*` rating; `V` rating
-filter; `z`/`Z` undo; `k` kind view; `L` sysex library; `S` scan; `i` device info; `?` help;
-`q` quit.
+filter; `z`/`Z` undo; `k` kind view; `L` sysex library (`l` preview,
+`p` auto-play); `S` scan; `i` device info; `?` help; `q` quit.
 
 ![Search screen](docs/screenshots/search.png)
 
@@ -373,12 +375,13 @@ morphcli db-fav ID | db-rate ID 0-5 | db-tag ID TAGS | db-note ID TEXT [--db PAT
 morphcli db-dedupe [--kind KIND] [--report | --discard] [--db PATH]
 morphcli db-capture --region REGION [--region REGION ...] [--slot N ...] [--db PATH] [policy]
 morphcli db-send [--kind KIND] [--source-label REGION] [--db PATH] [selection] [--dry-run | --yes]
+morphcli db-file-send FILE [--slot N] [--dry-run | --yes]
 ```
 
 Global options go before the subcommand: `morphcli --demo ...`. `ports`,
 `regions`, `list`, `fav`, `tags`, `backup list` construct no bridge and open
 no port, and so does every `db-*` command except `db-capture` and a live
-`db-send` (`db-send --dry-run` opens nothing).
+`db-send` or `db-file-send` (their `--dry-run` opens nothing).
 
 `--db PATH` for the library goes **after** the `db-*` subcommand (it is the
 shared family flag); the TUI's `--db` is an application option. The default
@@ -393,9 +396,9 @@ touch the user's library. Details and the supported file formats are in
 paced by `PRESET_GAP`) into a backup envelope, behind `--yes` because it
 reads from the unit. `morphcli backup list` shows them newest-first; corrupt
 files are listed with `error`. There is deliberately **no `backup restore`
-command**: the way presets go back is the library send (`db-send` / `i`),
-which writes one body per row to RAM behind a gate, a safety copy and a
-read-back. `load` exists in `emu/backup.py`, so a whole-bank restore from an
+command**: the way presets go back is the send (`db-send` / `i`, or
+`db-file-send` for a file), which writes one body per row to RAM behind a
+gate, a safety copy and a read-back. `load` exists in `emu/backup.py`, so a whole-bank restore from an
 envelope is possible future work; today the library send is the path.
 
 ## The bench, real hardware
@@ -419,13 +422,20 @@ was settled separately, by the human-attended
 
 ## Honest limits
 
-- **Presets are written only by the library send.** `db-send` / `i` sends
-  preset bodies to **RAM** presets, one row at a time, behind the gate, a
-  per-slot safety copy and a read-back; a disagreement is a failure and is
-  not logged for undo. `P-ROM` and `P-CARD` are not targets, `select` is
-  still the only sound-maker, and there is no whole-bank restore or export.
-  Midimap *parameters* can also be written, only behind the gate, after a
-  backup and with a read-back (TODO item 6).
+- **Presets are written only by the two sends.** `db-send` / `i` sends
+  library rows, and `db-file-send` sends the presets in one file, to
+  **RAM** presets one body at a time, behind the gate, a per-slot safety
+  copy and a read-back; a disagreement is a failure and is not logged for
+  undo. `P-ROM` and `P-CARD` are not targets, `select` and
+  the preview audition are the two sound-makers, and there is no whole-bank
+  restore or export. Midimap *parameters* can also be written, only behind
+  the gate, after a backup and with a read-back (TODO item 6).
+- **A preview writes the edit buffer, not a stored slot.** `l` loads one
+  preset into the unit's live edit-buffer parameters (8192-8469) and reads
+  every word back; nothing is stored and the buffer is restored when the
+  library closes. The bench that would prove it (`tools/bench_preview.py`)
+  is unrun, so the path is transcribed from the manual and exercised only
+  synthetically (TODO item 12).
 - **A parameter write is not a save.** It changes the unit's *scratch*
   midimap -- what it is using right now -- and not a stored location. Only the
   store writes a stored map, and nothing here calls a parameter write saved.

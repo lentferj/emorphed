@@ -94,17 +94,21 @@ This is the fact that shapes everything:
 
 ## Hardware rules
 
-- **emorphed writes midimap parameters and RAM presets, and nothing else.**
-  Preset Data is sent only by the library send (`i` / `db-send`), only to
-  `P-RAM`, and only behind the fence below. Hyperpreset Data is never sent;
-  `P-ROM` and `P-CARD` are marked not writable and are refused before
-  anything is read. Presets are otherwise read, selected or backed up.
+- **emorphed writes midimap parameters, the preset edit buffer, and RAM
+  presets, and nothing else.** The preset **edit buffer** is loaded by
+  Parameter Data (parameters 8192-8469, manual pp.229 and 250) for a
+  preview; it is a live buffer, never a stored slot. Preset Data is sent
+  only by the library send (`i` / `db-send`) and the file send
+  (`morphcli db-file-send`), only to `P-RAM`, and only behind the fence
+  below. Hyperpreset Data is never sent; `P-ROM` and
+  `P-CARD` are marked not writable and are refused before anything is read.
+  Presets are otherwise read, selected or backed up.
 - **The hardware suite stays read-only.** Its vocabulary is information
   requests, name requests, data reads, and the Bank Select / Program Change
-  pair from `select_messages`. `select` is the only sound-maker and the
-  hardware suite does not select. The one write exception is
-  `TestHardwareStore` (TODO item 6): a human-run bench step that stores
-  midimap 0 to itself and puts it back -- no agent runs it.
+  pair from `select_messages`. `select` and the preview audition are the
+  two sound-makers; the hardware suite does neither. The one write
+  exception is `TestHardwareStore` (TODO item 6): a human-run bench step
+  that stores midimap 0 to itself and puts it back -- no agent runs it.
 - **Only one session drives a unit at a time.** Develop and test
   synthetically: `--demo` constructs no bridge and opens no ports.
 - **`PRESET_GAP` is a guess** and is labelled as one. Do not quote it as a
@@ -181,8 +185,10 @@ each rule below is a rule, not a suggestion:
   through presets rolling across bank boundaries.
 
 Preset writes are **fenced too**, and only through the library send
-(`i` in the library, `morphcli db-send`). `select` is still the only
-sound-maker; the send writes stored presets and nothing plays.
+(`i` in the library, `morphcli db-send`) or the file send
+(`morphcli db-file-send`, a file's presets straight to RAM). `select` and
+the preview audition are the two sound-makers; a send writes stored presets
+and nothing plays.
 
 ## Preset sends are fenced (library send)
 
@@ -216,6 +222,67 @@ read-back is the only proof accepted.
 
 There is still no whole-bank restore and no preset *export* command. The
 send writes the rows the library holds, one body at a time.
+
+## Previews are fenced (library preview, presets only)
+
+A preview loads one library preset into the unit's **live preset edit
+buffer** and puts the buffer back when the library closes. It is
+transcribed from the manual and exercised only synthetically; **the bench
+that would prove it (`tools/bench_preview.py`) is unrun**, so nothing here
+may be called verified or confirmed on hardware.
+
+- **The gate is locked by default.** `w` arms it, and the gate is checked
+  in the application and again in the preview adapter. A locked gate
+  refuses before a byte is sent.
+- **Snapshot and safety copy first.** Before the first preview of a
+  session, the whole edit buffer is read and its words are written into
+  `backups/safety/pre-library-preview-*`. A failed snapshot or a failed
+  safety copy refuses the preview: **nothing was written**.
+- **Read-back only.** The load writes the preset's 278 words to parameters
+  8192-8469 (manual p.250; base 8192 per p.229) and reads every one back
+  through a Parameter Request (frames per p.234). Only an agreeing
+  read-back is reported as verified; a mismatch is reported, not hidden.
+  Parameter Data carries no acknowledgement, so the read-back is the only
+  evidence accepted.
+- **The restore is on close, and behind the gate.** The session restores
+  the snapshot when the library closes. The restore writes 278 parameters,
+  so a locked gate refuses it -- the status says the buffer was **not**
+  restored. A busy exchange or a failed read-back defers it too. In each
+  case the session keeps the pre-preview words, reopening the library
+  reuses them, and the **next close** retries. The restore is itself
+  written and read back. **Quitting restores too**: `q` on the main screen
+  restores the buffer before the application exits, even with the library
+  still open, and is behind the same gate. A locked gate, a busy exchange or
+  a failed read-back cannot be shown in the interface that is closing, so
+  the application prints one line to stderr saying the buffer was **not**
+  restored and where the original words are kept (the safety copy).
+- **A silent unit is found by one timeout.** The snapshot and the read-back
+  read one parameter first, then batches of eight, and stop at the first
+  batch with a silent word. Quit cancels a running snapshot or load between
+  parameters; it never cancels the restore.
+- **Presets only.** The preset range is the only one offered. Hyperpreset
+  preview (8704-8940) and midimap preview (the 2048-2407 scratch map) are
+  refused with a sentence: the midimap is not an audible object, and
+  loading it reroutes channels. Both are deferred past this iteration.
+- **No store and no `select`.** The preview writes the edit buffer only.
+  It sends no Preset Data, stores nothing, and never selects. What it
+  changes is lost on a power cycle like any other edit-buffer change.
+- **The audition is a second sound-maker.** `p` (auto-play) auditions a
+  verified load: notes `(60, 64, 67, 72)`, velocity 96, a 0.15 s hold and
+  a 0.02 s gap -- the phrase tg500ed and rxved use -- with an explicit
+  note-off per note and CC 123 (All Notes Off) in a `finally`, the extra
+  safety ensqsqed uses. `played` in the verdict says whether it happened;
+  a failed audition is a note on a verified load, not a failure.
+- **`a` (auto-preview) stays refused.** It would send MIDI on cursor
+  movement, against the cursor-silence contract. TODO item 11 is the
+  revisit.
+- **Compare Mode is advisory.** Master parameter 326 (manual p.250) is
+  read once; when On, a verified verdict carries the warning that SysEx
+  edits may not be heard outside the Preset menu. A refused read is treated
+  as "off" and changes no evidence.
+- **The cost is stated.** One preview is 278 parameter writes, which get no
+  reply, plus 278 reads, each a round trip. The pacing between writes is a
+  guess pending the bench.
 
 ## E-mu's content is not ours to redistribute
 
