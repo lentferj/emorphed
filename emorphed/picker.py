@@ -42,6 +42,8 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Label, Static
 
+from emorphed.text import literal
+
 __all__ = ["FilePickerScreen"]
 
 #: Suffixes worth showing first, in the order the library understands them.
@@ -154,15 +156,20 @@ class FilePickerScreen(ModalScreen[str | None]):
         table.clear(columns=False)
         for name, is_dir in rows:
             label = f"{name}/" if is_dir else name
-            table.add_row(label, key=f"{int(is_dir)}:{name}")
+            # A filename is not markup: a named bracketed part such as
+            # ``[old]`` would be read as a style tag and vanish, so every
+            # cell is escaped before the table renders it.
+            table.add_row(literal(label), key=f"{int(is_dir)}:{name}")
         if rows:
             table.move_cursor(row=0)
-        title = self._cwd
+        title = literal(self._cwd)
         if self._filter:
-            title += f"  [dim]filter: {self._filter}[/dim]"
+            title += f"  [dim]filter: {literal(self._filter)}[/dim]"
         self.query_one("#picker-title", Label).update(title)
         self.query_one("#picker-status", Static).update(
-            self._status or "enter choose · ⌫ up · home start · esc cancel"
+            literal(
+                self._status or "enter choose · ⌫ up · home start · esc cancel"
+            )
         )
 
     # --- keys ---------------------------------------------------------------

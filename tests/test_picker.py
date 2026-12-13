@@ -9,6 +9,7 @@ import os
 from typing import Any
 
 import pytest
+from rich.text import Text
 from textual.app import App
 from textual.widgets import DataTable
 
@@ -141,5 +142,36 @@ class TestThePicker:
             screen = app.screen
             assert isinstance(screen, FilePickerScreen)
             assert screen._cwd == os.getcwd()
+            await pilot.press("escape")
+        assert app.result is None
+
+    async def test_a_bracketed_name_is_text_not_markup(
+        self, tmp_path: Any
+    ) -> None:
+        """``[old]`` is part of a filename, not a style tag to swallow.
+
+        The table's cells are markup-parsed, so an unescaped name would
+        render as ``dump .syx``.
+        """
+        root = tmp_path / "brackets"
+        root.mkdir()
+        (root / "dump [old].syx").write_bytes(b"\xf0\xf7")
+        app = Host(str(root))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, FilePickerScreen)
+            table = screen.query_one("#picker-rows", DataTable)
+            cells = [
+                str(table.get_row_at(row)[0]) for row in range(table.row_count)
+            ]
+            assert any("[old]" in cell for cell in cells)
+            # Rendering the cell as the table will must keep the brackets.
+            rendered = [
+                Text.from_markup(cell).plain
+                for cell in cells
+                if "[old]" in cell
+            ]
+            assert rendered == ["dump [old].syx"]
             await pilot.press("escape")
         assert app.result is None
