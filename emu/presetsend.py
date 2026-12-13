@@ -184,6 +184,12 @@ def _row_index(
     label = str(getattr(row, "source_label", "") or "")
     region_id = region_of(label)
     raw_slot = getattr(row, "slot", None)
+    if raw_slot is None:
+        # A library row from the database carries its provenance as
+        # ``source_slot``; a row built for the screen carries ``slot``.
+        # Reading both keeps the CLI and the browser planning the same
+        # target instead of the CLI silently allocating from slot 0.
+        raw_slot = getattr(row, "source_slot", None)
     slot = (
         int(raw_slot)
         if isinstance(raw_slot, int) and not isinstance(raw_slot, bool)

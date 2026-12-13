@@ -181,6 +181,22 @@ class TestTheBridgeSend:
 
 
 class TestPlan:
+    def test_a_database_row_targets_its_source_slot(self) -> None:
+        """A library row carries ``source_slot``, not ``slot``.
+
+        The CLI hands database records straight to the planner; missing that
+        attribute used to allocate every target from RAM 0.
+        """
+        row = SimpleNamespace(
+            kind=banks.Kind.PRESET,
+            record=fx.body_for(banks.Kind.PRESET, "Invented"),
+            source_slot=73,
+            name="Invented",
+            source_label="P-RAM",
+        )
+        targets = presetsend.plan([row])
+        assert [target.index for target in targets] == [73]
+
     def test_a_ram_row_targets_its_own_slot(self) -> None:
         targets = presetsend.plan([_row(5)])
         assert [target.index for target in targets] == [5]

@@ -600,6 +600,19 @@ class TestSend:
         assert digest(target) == before
         assert not (tmp_path / "safety").exists()
 
+    def test_a_row_keeps_its_stored_slot(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """The target is the row's own slot, not a sequential allocation."""
+        target = tmp_path / "lib.db"
+        source = write_syx(
+            tmp_path / "in.syx",
+            fx.frame_for(banks.Kind.PRESET, 73, name="Sparse"),
+        )
+        assert main(["db-import", str(source), "--db", str(target)]) == 0
+        assert main(["db-send", "--db", str(target), "--dry-run"]) == 0
+        assert "would write preset 073" in capsys.readouterr().out
+
     def test_it_is_refused_without_yes(self, tmp_path: Path) -> None:
         target = self._library(tmp_path)
         assert main(["db-send", "--db", str(target)]) == 2  # noqa: PLR2004
