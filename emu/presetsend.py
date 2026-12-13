@@ -269,11 +269,20 @@ def new_safety_dir(prefix: str = "pre-library-send-") -> str:
 
 
 def _read_previous(
-    device: PresetDevice, targets: Sequence[SendTarget]
-) -> list[tuple[int, tuple[int, ...]]]:
-    """Read every target before any write; a failure sends nothing."""
+    device: PresetDevice,
+    targets: Sequence[SendTarget],
+    *,
+    cancel: threading.Event | None = None,
+) -> list[tuple[int, tuple[int, ...]]] | None:
+    """Read every target before any write; a failure sends nothing.
+
+    ``None`` means the user cancelled during the reads: nothing has been
+    sent, and the caller reports every target as unattempted.
+    """
     previous: list[tuple[int, tuple[int, ...]]] = []
     for target in targets:
+        if cancel is not None and cancel.is_set():
+            return None
         try:
             words = list(device.read_preset(target.index))
         except (m.ProtocolError, TimeoutError, OSError) as exc:
@@ -294,10 +303,18 @@ def _write_safety_copies(
     device: PresetDevice,
     previous: Sequence[tuple[int, tuple[int, ...]]],
     directory: str,
-) -> str:
-    """Save one preset backup per target; a failure sends nothing."""
+    *,
+    cancel: threading.Event | None = None,
+) -> bool:
+    """Save one preset backup per target; a failure sends nothing.
+
+    ``False`` means the user cancelled during the copies. Nothing has
+    been sent; the copies already written stay, as harmless evidence.
+    """
     os.makedirs(directory, exist_ok=True)
     for index, words in previous:
+        if cancel is not None and cancel.is_set():
+            return False
         try:
             record = backup.save_preset(
                 list(words),
@@ -317,10 +334,77 @@ def _write_safety_copies(
                 f"safety backup of preset {index:03d} failed; nothing sent: "
                 f"{error}"
             )
-    return directory
+    return True
 
 
-def execute(  # noqa: PLR0913 -- one keyword per phase knob
+def _cancelled_outcome(
+    targets: Sequence[SendTarget], directory: str | None
+) -> SendOutcome:
+    """A sweep stopped before its first write."""
+    return SendOutcome(
+        sent=(),
+        previous=(),
+        failures=(),
+        backup_dir=directory or "",
+        cancelled=True,
+        attempted=0,
+        unattempted=tuple(target.index for target in targets),
+    )
+
+
+def _prepare(
+    device: PresetDevice,
+    targets: Sequence[SendTarget],
+    directory: str | None,
+    cancel: threading.Event | None,
+) -> tuple[list[tuple[int, tuple[int, ...]]], str] | None:
+    """Read and safety-copy every target; ``None`` means cancelled."""
+    if cancel is not None and cancel.is_set():
+        return None
+    previous = _read_previous(device, targets, cancel=cancel)
+    if previous is None:
+        return None
+    directory = directory or new_safety_dir()
+    if not _write_safety_copies(device, previous, directory, cancel=cancel):
+        return None
+    return previous, directory
+
+
+def _write_one(
+    device: PresetDevice, target: SendTarget
+) -> tuple[bool, SendFailure | None, bool]:
+    """Send one target and read it back: ``(sent, failure, stop)``.
+
+    ``stop`` is set for a bare timeout, the silence that can mean a unit
+    that has stopped talking; the sweep ends rather than spending one
+    timeout per remaining slot.
+    """
+    words = list(m.from_words(target.body))
+    try:
+        device.send_preset(target.index, words)
+        read_back = list(device.read_preset(target.index))
+    except TimeoutError as exc:
+        return False, SendFailure(target.index, str(exc)), True
+    except (m.ProtocolError, OSError) as exc:
+        return False, SendFailure(target.index, str(exc)), False
+    agreed = sum(
+        1
+        for sent_word, got in zip(words, read_back, strict=False)
+        if sent_word == got
+    )
+    if len(read_back) == len(words) and agreed == len(words):
+        return True, None, False
+    return (
+        False,
+        SendFailure(
+            target.index,
+            f"read-back disagreed ({agreed}/{len(words)} words agree)",
+        ),
+        False,
+    )
+
+
+def execute(  # noqa: C901, PLR0913 -- one branch per phase and refusal
     device: PresetDevice,
     targets: Sequence[SendTarget],
     *,
@@ -333,7 +417,10 @@ def execute(  # noqa: PLR0913 -- one keyword per phase knob
 
     Nothing is written until every target has been read and its safety
     copy saved; a refusal at that stage raises :class:`PresetSendError`
-    and the unit is unchanged. A write whose read-back disagrees is a
+    and the unit is unchanged. Cancellation is checked during the safety
+    reads and the copies as well as between writes, so a cancel never waits
+    for a whole bank: stopping before the first write sends nothing and
+    names every target unattempted. A write whose read-back disagrees is a
     failure and is not reported as sent -- the read-back is the only
     evidence this build accepts. A bare timeout stops the sweep, because
     it is the silence that could mean a unit that is no longer talking,
@@ -344,10 +431,10 @@ def execute(  # noqa: PLR0913 -- one keyword per phase knob
     targets = tuple(targets)
     if not targets:
         raise PresetSendError("choose at least one preset; nothing to send")
-    previous = _read_previous(device, targets)
-    directory = _write_safety_copies(
-        device, previous, directory or new_safety_dir()
-    )
+    prepared = _prepare(device, targets, directory, cancel)
+    if prepared is None:
+        return _cancelled_outcome(targets, directory)
+    previous, directory = prepared
     previous_by_index = dict(previous)
 
     sent: list[int] = []
@@ -370,31 +457,14 @@ def execute(  # noqa: PLR0913 -- one keyword per phase knob
                 len(targets),
                 failures=len(failures),
             )
-        words = list(m.from_words(target.body))
-        try:
-            device.send_preset(target.index, words)
-            read_back = list(device.read_preset(target.index))
-        except TimeoutError as exc:
-            failures.append(SendFailure(target.index, str(exc)))
+        written, failure, stop = _write_one(device, target)
+        if written:
+            sent.append(target.index)
+        elif failure is not None:
+            failures.append(failure)
+        if stop:
             unattempted.extend(item.index for item in targets[position + 1 :])
             break
-        except (m.ProtocolError, OSError) as exc:
-            failures.append(SendFailure(target.index, str(exc)))
-            continue
-        agreed = sum(
-            1
-            for sent_word, got in zip(words, read_back, strict=False)
-            if sent_word == got
-        )
-        if len(read_back) == len(words) and agreed == len(words):
-            sent.append(target.index)
-        else:
-            failures.append(
-                SendFailure(
-                    target.index,
-                    f"read-back disagreed ({agreed}/{len(words)} words agree)",
-                )
-            )
         if cancel is not None and cancel.is_set():
             cancelled = True
             unattempted.extend(item.index for item in targets[position + 1 :])

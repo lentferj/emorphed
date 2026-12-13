@@ -89,6 +89,7 @@ class _Device:
         fail_write: dict[int, BaseException] | None = None,
         disagree: bool = False,
         fail_readback_at: int | None = None,
+        on_read: Any = None,
     ) -> None:
         self.presets = {index: _words(index) for index in range(128)}
         self.reads: list[int] = []
@@ -98,11 +99,14 @@ class _Device:
         self._disagree = disagree
         self._fail_readback_at = fail_readback_at
         self._next_read_fails = False
+        self._on_read = on_read
 
     def read_preset(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:
         self.reads.append(index)
+        if self._on_read is not None:
+            self._on_read(index)
         if self._next_read_fails:
             self._next_read_fails = False
             raise TimeoutError("silent")
@@ -316,6 +320,49 @@ class TestExecute:
         assert outcome.failures[0].index == 3  # noqa: PLR2004
         assert outcome.unattempted == (4, 5)
         assert outcome.sent == ()
+
+    def test_cancel_during_the_safety_read_stops_at_once(
+        self, tmp_path: Any
+    ) -> None:
+        """A cancel must not wait for a whole bank of safety reads."""
+        cancel = threading.Event()
+        device = _Device(on_read=lambda _index: cancel.set())
+        targets = presetsend.plan([_row(3), _row(4, seed=1), _row(5, seed=2)])
+        outcome = presetsend.execute(
+            device,
+            targets,
+            directory=str(tmp_path),
+            cancel=cancel,
+            sleep=lambda _s: None,
+        )
+        assert outcome.cancelled
+        assert device.reads == [3]
+        assert device.writes == []
+        assert outcome.unattempted == (3, 4, 5)
+
+    def test_cancel_during_the_safety_copy_writes_nothing(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cancel = threading.Event()
+        real = backup.save_preset
+
+        def save_then_cancel(*args: Any, **kwargs: Any) -> Any:
+            cancel.set()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr("emu.backup.save_preset", save_then_cancel)
+        device = _Device()
+        targets = presetsend.plan([_row(3), _row(4, seed=1)])
+        outcome = presetsend.execute(
+            device,
+            targets,
+            directory=str(tmp_path),
+            cancel=cancel,
+            sleep=lambda _s: None,
+        )
+        assert outcome.cancelled
+        assert device.writes == []
+        assert outcome.unattempted == (3, 4)
 
     def test_cancel_before_the_first_write_sends_nothing(
         self, tmp_path: Any
