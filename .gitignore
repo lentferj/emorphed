@@ -11,3 +11,6 @@ emu/data/catalog.json
 
 # A disposable cache of which port answered last.
 config.toml
+
+# Local agent tooling state; never part of the published tree.
+.opencode/
