@@ -404,7 +404,10 @@ def _cmd_import(args: argparse.Namespace) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 1
             return _import_sources(store, sources, args, dry_run=True)
-    if args.db is not None:
+    # Probe before opening for writing, whether the target was named or is
+    # the conventional path: `mutable_store` would otherwise create, migrate
+    # or leave the real library in WAL mode before the check could refuse it.
+    if os.path.exists(_target_path(args.db)):
         with snapshot_store(args.db) as probe:
             try:
                 _check_target(probe)

@@ -193,6 +193,40 @@ class TestImport:
             main(["db-import", str(source), "--db", str(target)])
         assert not target.exists()
 
+    def test_a_foreign_default_library_is_refused_without_opening_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No ``--db`` must check the conventional path too.
+
+        Opening the real library for writing first would migrate it and
+        leave it in WAL mode before the compatibility check could refuse it,
+        so the file is compared byte for byte afterwards.
+        """
+        default = tmp_path / "default-library.db"
+        store = libdb.store(str(default))
+        try:
+            store.insert_record(
+                fx.body_for(banks.Kind.PRESET, "Alpha"),
+                kind=banks.Kind.PRESET,
+                source_kind="syx",
+            )
+        finally:
+            store.close()
+        # A row of a kind this build cannot read: the compatibility check
+        # refuses the file, which is exactly what must happen before the
+        # library is opened for writing.
+        raw = sqlite3.connect(default)
+        try:
+            with raw:
+                raw.execute("UPDATE records SET kind = 'bogus'")
+        finally:
+            raw.close()
+        before = digest(default)
+        monkeypatch.setattr("emu.syxdb.default_path", lambda: str(default))
+        source = two_presets(tmp_path / "in.syx")
+        assert main(["db-import", str(source)]) == 1
+        assert digest(default) == before
+
     def test_a_standard_midi_file_is_refused(self, tmp_path: Path) -> None:
         # A real SMF event: F0, a VLQ length, then the payload without its
         # own F7 -- the shape raw scanning cannot read.
