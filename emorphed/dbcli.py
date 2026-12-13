@@ -47,7 +47,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from emorphed.syxdblib import SlotNote
-from emu import banks, importer, records
+from emu import banks, importer, presetsend, records
 from emu import capture as cap
 from emu import favorites as favmod
 from emu import messages as m
@@ -623,6 +623,84 @@ def _dedupe_discard(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _send_rows(args: argparse.Namespace) -> list[Any]:
+    """The library rows this command line selects, from a snapshot."""
+    selection = syxdb.selection_of(args)
+    kind = getattr(args, "kind", None) or banks.Kind.PRESET
+    with snapshot_store(args.db) as store:
+        rows = store.list_records(
+            kind=kind,
+            search=selection.search or None,
+            favourites=selection.favs,
+            rating_equal=selection.rating_equal,
+            rating_at_least=selection.rating_at_least,
+            order=getattr(args, "order", "id"),
+        )
+    wanted = getattr(args, "source_label", None)
+    if wanted:
+        rows = [
+            r for r in rows if presetsend.region_of(r.source_label) == wanted
+        ]
+    return rows
+
+
+def _report_send_outcome(outcome: presetsend.SendOutcome, planned: int) -> int:
+    for failure in outcome.failures:
+        print(
+            f"  preset {failure.index:03d}: {failure.reason}",
+            file=sys.stderr,
+        )
+    for index in outcome.unattempted:
+        print(f"  preset {index:03d}: not attempted", file=sys.stderr)
+    if outcome.cancelled:
+        print(
+            f"cancelled after {outcome.attempted}/{planned} request(s)",
+            file=sys.stderr,
+        )
+    print(
+        f"sent {len(outcome.sent)}, failed {len(outcome.failures)}, "
+        f"unattempted {len(outcome.unattempted)}"
+        + (f"; safety copies in {outcome.backup_dir}" if outcome.sent else "")
+    )
+    partial = bool(
+        outcome.failures or outcome.unattempted or outcome.cancelled
+    )
+    return 1 if partial else 0
+
+
+def _cmd_send(args: argparse.Namespace, device: Device | None) -> int:
+    """Write selected preset bodies to the unit's stored RAM presets.
+
+    The plan is built from a read-only snapshot before anything is sent,
+    so a row that cannot be written refuses the whole selection. A live
+    send takes one safety copy per target first (``emu.presetsend``), and
+    only a read-back that agrees is reported as sent.
+    """
+    rows = _send_rows(args)
+    if not rows:
+        print("no records match; nothing sent", file=sys.stderr)
+        return 1
+    try:
+        targets = presetsend.plan(rows)
+    except presetsend.PresetSendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        for target in targets:
+            print(f"would write preset {target.index:03d} ({target.name!r})")
+        print(f"would write {len(targets)} preset(s); nothing sent")
+        return 0
+    if device is None:
+        print("error: db-send needs a device (or --demo)", file=sys.stderr)
+        return 1
+    try:
+        outcome = presetsend.execute(device, targets)
+    except presetsend.PresetSendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return _report_send_outcome(outcome, len(targets))
+
+
 def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
     args: argparse.Namespace, device: Device | None
 ) -> int:
@@ -741,6 +819,35 @@ def register(sub: Any) -> None:
     sp.set_defaults(handler=_cmd_dedupe)
 
     sp = sub.add_parser(
+        "db-send", help="write preset bodies to the unit's RAM presets"
+    )
+    syxdb.add_cli(sp, selection=True, policy=False, dry_run=True)
+    sp.add_argument(
+        "--kind",
+        choices=list(banks.Kind.ALL),
+        default=banks.Kind.PRESET,
+        help="which kind of record to take from the library "
+        "(default: preset, the only kind this build can write)",
+    )
+    sp.add_argument(
+        "--source-label",
+        default=None,
+        metavar="REGION",
+        choices=banks.region_ids(),
+        help="only rows stored with this provenance region (e.g. P-RAM)",
+    )
+    # ``default=SUPPRESS`` so the global ``--yes`` before the subcommand is
+    # not overwritten by this parser's default; either spelling arms it.
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="confirm writing to the unit; a live send without it is refused",
+    )
+    sp.add_argument("--order", choices=sorted(("id", "name")), default="id")
+    sp.set_defaults(handler=_cmd_send, needs_device=True)
+
+    sp = sub.add_parser(
         "db-capture", help="read stored records into the library"
     )
     add_import_flags(sp, dry_run=False, kind=False)
@@ -815,6 +922,18 @@ def preflight(  # noqa: C901, PLR0912 -- one refusal per command
             _capture_notes(args)
         except (sqlite3.Error, RuntimeError, OSError) as exc:
             raise UsageError(str(exc)) from exc
+    elif command == "db-send":
+        try:
+            syxdb.selection_of(args)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
+        if not getattr(args, "dry_run", False) and not getattr(
+            args, "yes", False
+        ):
+            raise UsageError(
+                "db-send replaces stored presets; pass --yes (or --dry-run "
+                "to see the plan)"
+            )
     elif command == "db-import":
         for path in args.file:
             if os.path.isdir(path):
@@ -823,7 +942,7 @@ def preflight(  # noqa: C901, PLR0912 -- one refusal per command
 
 def run(args: argparse.Namespace, device: Device | None = None) -> int:
     """Dispatch one parsed ``db-*`` command."""
-    handler: Callable[[argparse.Namespace], int | None] = args.handler
+    handler: Callable[..., int | None] = args.handler
     if getattr(args, "needs_device", False):
-        return _cmd_capture(args, device)
+        return int(handler(args, device) or 0)
     return int(handler(args) or 0)

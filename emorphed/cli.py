@@ -449,6 +449,10 @@ def _cmd_backup(_device: Device | None, args: argparse.Namespace) -> None:
 def _offline(args: argparse.Namespace) -> bool:
     if args.command in OFFLINE:
         return True
+    if args.command == "db-send":
+        # A dry run reads the library and prints the plan; a live send
+        # needs the unit.
+        return bool(getattr(args, "dry_run", False))
     if args.command.startswith("db-"):
         return bool(args.command != "db-capture")
     is_backup_list = (
@@ -464,7 +468,8 @@ OFFLINE = {"regions", "list", "read", "fav", "tags", "ports"}
 def build_parser() -> argparse.ArgumentParser:
     parser = make_parser(
         "morphcli",
-        "Browse an E-mu Morpheus. Read-only except `select`.",
+        "Browse an E-mu Morpheus. Read-only except `select` and the "
+        "gated `db-send`.",
         distribution="emorphed",
     )
     add_common_arguments(

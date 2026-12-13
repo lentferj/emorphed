@@ -576,6 +576,82 @@ class TestCapture:
         assert not target.exists()
 
 
+class TestSend:
+    """``db-send``: plan from the library, write through the safety fence."""
+
+    def _library(self, tmp_path: Path) -> Path:
+        target = tmp_path / "lib.db"
+        source = write_syx(
+            tmp_path / "in.syx",
+            fx.frame_for(banks.Kind.PRESET, 0, name="Alpha"),
+            fx.frame_for(banks.Kind.PRESET, 1, name="Beta"),
+        )
+        assert main(["db-import", str(source), "--db", str(target)]) == 0
+        return target
+
+    def test_a_dry_run_names_the_plan_and_writes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        target = self._library(tmp_path)
+        before = digest(target)
+        assert main(["db-send", "--db", str(target), "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "would write 2 preset(s)" in out
+        assert digest(target) == before
+        assert not (tmp_path / "safety").exists()
+
+    def test_it_is_refused_without_yes(self, tmp_path: Path) -> None:
+        target = self._library(tmp_path)
+        assert main(["db-send", "--db", str(target)]) == 2  # noqa: PLR2004
+
+    def test_a_demo_send_takes_a_safety_copy_and_writes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        target = self._library(tmp_path)
+        assert main(["--demo", "db-send", "--db", str(target), "--yes"]) == 0
+        saved = list((tmp_path / "safety").iterdir())
+        assert saved, "a live send must leave a safety copy behind"
+
+    def test_a_rom_row_refuses_the_whole_selection(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        target = tmp_path / "lib.db"
+        source = write_syx(
+            tmp_path / "in.syx",
+            fx.frame_for(banks.Kind.PRESET, 0, name="Alpha"),
+            fx.frame_for(banks.Kind.PRESET, 128, name="Fixed"),
+        )
+        assert main(["db-import", str(source), "--db", str(target)]) == 0
+        assert main(["--demo", "db-send", "--db", str(target), "--yes"]) == 1
+        assert "not writable" in capsys.readouterr().err
+
+    def test_the_source_filter_takes_only_the_named_region(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        target = tmp_path / "lib.db"
+        source = write_syx(
+            tmp_path / "in.syx",
+            fx.frame_for(banks.Kind.PRESET, 0, name="Alpha"),
+            fx.frame_for(banks.Kind.PRESET, 128, name="Fixed"),
+        )
+        assert main(["db-import", str(source), "--db", str(target)]) == 0
+        assert (
+            main(
+                [
+                    "db-send",
+                    "--db",
+                    str(target),
+                    "--source-label",
+                    "P-RAM",
+                    "--dry-run",
+                ]
+            )
+            == 0
+        )
+        assert "would write 1 preset(s)" in capsys.readouterr().out
+
+
 class TestCapturePreflight:
     def test_an_invalid_target_is_refused_before_any_device_connects(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
