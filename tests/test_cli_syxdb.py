@@ -77,6 +77,117 @@ class TestArgumentPlacement:
         ]
 
 
+class TestFileSend:
+    """`db-file-send`: a file's presets straight to the unit's RAM."""
+
+    def _file(
+        self, tmp_path: Path, *frames: bytes, name: str = "in.syx"
+    ) -> str:
+        path = tmp_path / name
+        path.write_bytes(b"".join(frames))
+        return str(path)
+
+    def test_a_dry_run_plans_every_preset_and_writes_nothing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = self._file(
+            tmp_path,
+            fx.frame_for(banks.Kind.PRESET, 3, name="Alpha"),
+            fx.frame_for(banks.Kind.PRESET, 9, name="Beta"),
+        )
+        assert main(["db-file-send", source, "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "2 preset(s)" in out
+        assert "preset 003" in out and "preset 009" in out
+        assert "would write 2 preset(s); nothing sent" in out
+
+    def test_a_midi_file_is_a_source_like_a_syx_file(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        frame = fx.frame_for(banks.Kind.PRESET, 12, name="InSong")
+        body = frame[1:]  # F0 ... F7, as the event's payload
+        track = (
+            b"\x00\xf0"
+            + bytes([(len(body) >> 7) | 0x80, len(body) & 0x7F])
+            + body
+            + b"\x00\xff\x2f\x00"
+        )
+        source = tmp_path / "song.mid"
+        source.write_bytes(
+            b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60"
+            + b"MTrk"
+            + len(track).to_bytes(4, "big")
+            + track
+        )
+        assert main(["db-file-send", str(source), "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "mid, 1 record(s), 1 preset(s)" in out
+        assert "preset 012" in out
+
+    def test_it_is_refused_without_yes(self, tmp_path: Path) -> None:
+        source = self._file(
+            tmp_path, fx.frame_for(banks.Kind.PRESET, 0, name="Alpha")
+        )
+        assert main(["db-file-send", source]) == 2  # noqa: PLR2004
+
+    def test_a_demo_send_writes_and_leaves_a_safety_copy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        source = self._file(
+            tmp_path, fx.frame_for(banks.Kind.PRESET, 5, name="Alpha")
+        )
+        assert main(["--demo", "db-file-send", source, "--yes"]) == 0
+        assert list((tmp_path / "safety").iterdir())
+
+    def test_non_preset_records_are_named_and_skipped(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = self._file(
+            tmp_path,
+            fx.frame_for(banks.Kind.PRESET, 1, name="Alpha"),
+            fx.frame_for(banks.Kind.HYPERPRESET, 0, name="Stack"),
+        )
+        assert main(["db-file-send", source, "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "1 non-preset record(s) skipped" in out
+        assert "preset 001" in out
+
+    def test_an_explicit_slot_places_the_file_from_there(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = self._file(
+            tmp_path,
+            fx.frame_for(banks.Kind.PRESET, 100, name="Alpha"),
+            fx.frame_for(banks.Kind.PRESET, 101, name="Beta"),
+        )
+        assert main(["db-file-send", source, "--slot", "20", "--dry-run"]) == 0
+        out = capsys.readouterr().out
+        assert "preset 020" in out and "preset 021" in out
+
+    def test_a_rom_record_refuses_the_selection(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = self._file(
+            tmp_path,
+            fx.frame_for(banks.Kind.PRESET, 0, name="Alpha"),
+            fx.frame_for(banks.Kind.PRESET, 128, name="Fixed"),
+        )
+        assert main(["db-file-send", source, "--dry-run"]) == 1
+        err = capsys.readouterr().err
+        assert "not writable" in err and "nothing sent" in err
+
+    def test_a_file_with_no_presets_says_so(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        source = self._file(
+            tmp_path, fx.frame_for(banks.Kind.MIDIMAP, 0, name="Map")
+        )
+        assert main(["db-file-send", source, "--dry-run"]) == 1
+        err = capsys.readouterr().err
+        assert "no preset records" in err
+
+
 class TestImport:
     def test_repeated_slots_are_two_rows(self, tmp_path: Path) -> None:
         source = two_presets(tmp_path / "in.syx")
@@ -227,23 +338,34 @@ class TestImport:
         assert main(["db-import", str(source)]) == 1
         assert digest(default) == before
 
-    def test_a_standard_midi_file_is_refused(self, tmp_path: Path) -> None:
-        # A real SMF event: F0, a VLQ length, then the payload without its
-        # own F7 -- the shape raw scanning cannot read.
+    def test_a_standard_midi_file_is_imported(self, tmp_path: Path) -> None:
+        # A real SMF event: F0, a VLQ length, then the payload. The body
+        # itself carries no leading F0 and no trailing F7; the event does.
         source = tmp_path / "song.mid"
-        payload = fx.body_for(banks.Kind.PRESET, "Alpha")
+        frame = fx.frame_for(banks.Kind.PRESET, 0, name="Alpha")
+        # The event's payload ends the SysEx: the F7 belongs to the message,
+        # so it is counted in the length rather than left as a stray byte.
+        payload = frame[1:]
+        track = (
+            b"\x00\xf0"
+            # A variable-length quantity: the high bit says "another byte
+            # follows", so 557 is 0x84 0x2D.
+            + bytes([(len(payload) >> 7) | 0x80, len(payload) & 0x7F])
+            + payload
+            + b"\x00\xff\x2f\x00"
+        )
         source.write_bytes(
             b"MThd\x00\x00\x00\x06\x00\x00\x00\x01\x00\x60"
-            + b"MTrk\x00\x00\x00\x00"
-            + b"\x00\xf0"
-            + bytes([len(payload) >> 7, len(payload) & 0x7F])
-            + payload
-            + b"\xf7"
+            + b"MTrk"
+            + len(track).to_bytes(4, "big")
+            + track
         )
         target = tmp_path / "lib.db"
-        with pytest.raises(SystemExit):
-            main(["db-import", str(source), "--db", str(target)])
-        assert not target.exists()
+        assert main(["db-import", str(source), "--db", str(target)]) == 0
+        with libdb.store(str(target)) as store:
+            rows = store.list_records()
+        assert [row.kind for row in rows] == [banks.Kind.PRESET]
+        assert rows[0].record == frame[8:-2]
 
     def test_a_bad_frame_beside_a_good_one_is_reported_but_kept(
         self, tmp_path: Path

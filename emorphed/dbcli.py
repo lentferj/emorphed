@@ -13,12 +13,15 @@
 # FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
 # details.
 
-"""The ``db-*`` commands: a local library, never a device write.
+"""The ``db-*`` commands: a local library, and the two fenced preset sends.
 
 Import, listing, annotations, duplicate reports and capture all store the
 Morpheus's own bodies in the shared :mod:`vinsynlib.syxdb` store. Capture
-reads the instrument; nothing here sends a preset, selects a sound or
-restores hardware.
+reads the instrument. Two commands write to it, and only through
+:mod:`emu.presetsend` -- ``db-send`` (library rows to RAM presets) and
+``db-file-send`` (the presets in one file to RAM presets), each requiring
+``--yes`` and safety-copying every target first. Nothing here selects a
+sound or restores hardware.
 
 Two rules shape the file access:
 
@@ -701,6 +704,126 @@ def _cmd_send(args: argparse.Namespace, device: Device | None) -> int:
     return _report_send_outcome(outcome, len(targets))
 
 
+@dataclass(frozen=True)
+class _FileRow:
+    """One file record in the shape :func:`presetsend.plan` reads.
+
+    A library row and a file record carry the same facts under different
+    names (``slot``/``source_slot``, a bare region id against a capture's
+    provenance label); this adapter is that one translation, so the send
+    planner is the only thing deciding a target.
+    """
+
+    kind: str
+    record: bytes
+    slot: int | None
+    source_label: str
+    name: str
+
+
+def _file_rows(
+    source: importer.ImportSource, *, slot: int | None
+) -> tuple[list[_FileRow], int]:
+    """The file's preset rows, and how many records were not presets."""
+    rows: list[_FileRow] = []
+    skipped = 0
+    for record in source.records:
+        if record.slot.kind != banks.Kind.PRESET:
+            skipped += 1
+            continue
+        name = libdb.CODEC.name(record.body, record.slot.kind).rstrip()
+        if slot is None:
+            # Each record keeps the slot the file gave it, and its own
+            # region: a ROM record is then refused by the planner rather
+            # than silently retargeted.
+            rows.append(
+                _FileRow(
+                    kind=record.slot.kind,
+                    record=record.body,
+                    slot=record.slot.number,
+                    source_label=record.slot.region.id,
+                    name=name,
+                )
+            )
+        else:
+            # An explicit --slot says "put the file here", so provenance is
+            # deliberately overridden; the planner still refuses an overrun
+            # or two rows aimed at one slot.
+            rows.append(
+                _FileRow(
+                    kind=record.slot.kind,
+                    record=record.body,
+                    # ``len(rows)`` counts presets only, so a skipped
+                    # hyperpreset does not leave a hole in the placement.
+                    slot=slot + len(rows),
+                    source_label=banks.region("P-RAM").id,
+                    name=name,
+                )
+            )
+    return rows, skipped
+
+
+def _cmd_file_send(args: argparse.Namespace, device: Device | None) -> int:
+    """Write the presets in one file straight to the unit's RAM presets.
+
+    The second half of ``db-import``: the shape of ``tg500ed``'s ``send``.
+    The file is read and the whole selection planned -- every
+    body checked for width, every target resolved, every refusal named --
+    before a port is opened, and the live write goes through the same
+    :func:`emu.presetsend.execute` the library send and its undo use, so
+    each target is read, safety-copied and read back.
+    """
+    try:
+        targets = _plan_file_send(args)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}; nothing sent", file=sys.stderr)
+        return 1
+    for target in targets:
+        print(
+            f"  preset {target.index:03d} <- {target.name!r} "
+            f"({target.source_label})"
+        )
+    if args.dry_run:
+        print(f"would write {len(targets)} preset(s); nothing sent")
+        return 0
+    if device is None:
+        print(
+            "error: db-file-send needs a device (or --demo)", file=sys.stderr
+        )
+        return 1
+    try:
+        outcome = presetsend.execute(device, targets)
+    except presetsend.PresetSendError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return _report_send_outcome(outcome, len(targets))
+
+
+def _plan_file_send(
+    args: argparse.Namespace,
+) -> tuple[presetsend.SendTarget, ...]:
+    """Read the file and plan the whole selection, before any port.
+
+    Raises ``ValueError`` (the file readers' and the planner's own type)
+    with a sentence naming what is wrong; the caller adds "nothing sent".
+    The summary line is printed first, so a file whose only records are
+    another kind says how many it held.
+    """
+    source = importer.read_import(args.file)
+    rows, skipped = _file_rows(source, slot=args.slot)
+    print(
+        f"{source.path}: {source.format}, {len(source.records)} record(s), "
+        f"{len(rows)} preset(s)"
+        + (f", {skipped} non-preset record(s) skipped" if skipped else "")
+    )
+    if not rows:
+        raise ValueError(
+            "the file holds no preset records; only presets have a write "
+            "message in this build"
+        )
+    return presetsend.plan(rows)
+
+
 def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
     args: argparse.Namespace, device: Device | None
 ) -> int:
@@ -778,7 +901,7 @@ def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
 
 def register(sub: Any) -> None:
     """Add the eight ``db-*`` commands to the CLI's subparsers."""
-    sp = sub.add_parser("db-import", help="import raw SysEx or .sqs records")
+    sp = sub.add_parser("db-import", help="import .syx, .sqs or .mid records")
     add_import_flags(sp, files=True)
     sp.set_defaults(handler=_cmd_import)
 
@@ -846,6 +969,38 @@ def register(sub: Any) -> None:
     )
     sp.add_argument("--order", choices=sorted(("id", "name")), default="id")
     sp.set_defaults(handler=_cmd_send, needs_device=True)
+
+    sp = sub.add_parser(
+        "db-file-send",
+        help="write the presets in a file to the unit's RAM presets",
+    )
+    # No ``--db``: this command reads a file, never the library, and a flag
+    # accepted and ignored is the trap the shared builder exists to close.
+    sp.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="print the plan and write nothing; opens no port",
+    )
+    sp.add_argument(
+        "file",
+        help="a .syx, .sqs or .mid holding preset records",
+    )
+    sp.add_argument(
+        "--slot",
+        type=int,
+        default=None,
+        metavar="N",
+        help="place the file's presets in RAM from slot N onwards instead "
+        "of keeping each record's own slot",
+    )
+    sp.add_argument(
+        "--yes",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="confirm writing to the unit; a live send without it is refused",
+    )
+    sp.set_defaults(handler=_cmd_file_send, needs_device=True)
 
     sp = sub.add_parser(
         "db-capture", help="read stored records into the library"
@@ -934,6 +1089,18 @@ def preflight(  # noqa: C901, PLR0912 -- one refusal per command
                 "db-send replaces stored presets; pass --yes (or --dry-run "
                 "to see the plan)"
             )
+    elif command == "db-file-send":
+        if not getattr(args, "dry_run", False) and not getattr(
+            args, "yes", False
+        ):
+            raise UsageError(
+                "db-file-send replaces stored presets; pass --yes (or "
+                "--dry-run to see the plan)"
+            )
+        if args.slot is not None and not 0 <= args.slot < 128:  # noqa: PLR2004
+            raise UsageError(f"--slot is 0-127 (RAM presets), not {args.slot}")
+        if os.path.isdir(args.file):
+            raise UsageError(f"{args.file} is a directory, not a file")
     elif command == "db-import":
         for path in args.file:
             if os.path.isdir(path):
