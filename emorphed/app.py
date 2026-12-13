@@ -1202,11 +1202,10 @@ class EmorphedApp(App[None]):
             self._apply_parameter(offset, value)
 
         def _on_undo(count: int | None) -> None:
-            # The undo body awaits a preset-restore worker, so it runs as a
-            # task on the loop rather than blocking this key handler.
-            self.run_worker(
-                self._undo_master_edits(count), group="undo", exclusive=True
-            )
+            # The undo body awaits a preset-restore worker, so it is
+            # scheduled: awaiting it inside this key handler would hold the
+            # App's message pump for the whole restore.
+            self._schedule_undo(count)
 
         ui_kwargs: dict[str, Any] = {
             "on_edit": _on_edit,
@@ -2150,10 +2149,25 @@ class EmorphedApp(App[None]):
                 top.say(sentence, refused=refused)
 
     async def action_undo(self) -> None:
-        await self._undo_master_edits(1)
+        self._schedule_undo(1)
 
     async def action_undo_all(self) -> None:
-        await self._undo_master_edits(None)
+        self._schedule_undo(None)
+
+    def _schedule_undo(self, count: int | None) -> None:
+        """Start the undo as a task and return at once.
+
+        ``_undo_master_edits`` awaits a preset-restore worker; awaiting it
+        inside a key handler would stop the App processing messages until
+        the restore finished, so it is scheduled instead. Not exclusive: a
+        second press must not cancel the first task mid-restore, because
+        the records it consumed from the log would be lost. The busy guard
+        is what keeps a second press from racing the first.
+        """
+        if self._busy:
+            self.notify_status("busy", refused=True)
+            return
+        self.run_worker(self._undo_master_edits(count), group="undo")
 
     async def _restore_preset(
         self, index: int, words: tuple[int, ...]
@@ -2433,7 +2447,7 @@ class EmorphedApp(App[None]):
         presets = 0
         refusals: list[str] = []
         not_applied: list[Any] = []
-        for record in taken:
+        for position, record in enumerate(taken):
             change = record.payload
             if isinstance(change, FavouriteChange):
                 favourites += 1
@@ -2472,9 +2486,19 @@ class EmorphedApp(App[None]):
                 else:
                     not_applied.append(record)
             elif isinstance(change, PresetChange):
-                ok, why = await self._restore_preset(
-                    change.index, change.words
-                )
+                try:
+                    ok, why = await self._restore_preset(
+                        change.index, change.words
+                    )
+                except asyncio.CancelledError:
+                    # The records plan() consumed must go back on the log;
+                    # a cancelled undo otherwise loses them. The restore in
+                    # flight may still land, and re-running it is idempotent.
+                    not_applied.append(record)
+                    pending = not_applied + list(taken[position + 1 :])
+                    for lost in reversed(pending):
+                        self._undo_log.push(lost)
+                    raise
                 if ok:
                     presets += 1
                 else:

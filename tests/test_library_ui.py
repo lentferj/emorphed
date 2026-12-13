@@ -184,7 +184,13 @@ class TestSend:
 
                 monkeypatch.setattr("emu.backup.save_preset", refuse)
                 await app.action_undo_all()
-                await pilot.pause()
+                await _until(
+                    pilot,
+                    lambda: (
+                        "safety copy failed"
+                        in str(app.query_one("#status", Static).render())
+                    ),
+                )
                 assert device.read_preset(0) == sent
                 text = str(app.query_one("#status", Static).render())
                 assert "safety copy failed" in text, text
@@ -250,9 +256,14 @@ class TestSend:
                 )
                 assert preset_changes == 2  # noqa: PLR2004
                 await app.action_undo_all()
-                await pilot.pause()
-                assert device.read_preset(0) == before[0]
-                assert device.read_preset(1) == before[1]
+                await _until(
+                    pilot,
+                    lambda: (
+                        device.read_preset(0) == before[0]
+                        and device.read_preset(1) == before[1]
+                        and not app._active_workers
+                    ),
+                )
         finally:
             store.close()
 

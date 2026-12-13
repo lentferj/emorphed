@@ -34,6 +34,7 @@ from emorphed.app import (
     VIEW_ALL_FAVOURITES,
     VIEW_BANK_FAVOURITES,
     EmorphedApp,
+    PresetChange,
 )
 from emorphed.demo import DemoDevice, _seed_midimap
 from emorphed.scan import ScanScreen
@@ -537,6 +538,28 @@ class TestUndoPins:
         app._busy_gate.refuse("busy")
         asyncio.run(app.action_undo())
         assert ("busy", True) in said
+
+    async def test_cancelling_an_undo_returns_its_records(self) -> None:
+        """A cancelled restore must not lose what plan() consumed."""
+        app = EmorphedApp(DemoDevice(), demo=True)
+        app._gate.armed = True
+        app._push_change(PresetChange(0, tuple(range(278))))
+        started = asyncio.Event()
+
+        async def slow_restore(
+            index: int, words: tuple[int, ...]
+        ) -> tuple[bool, str]:
+            started.set()
+            await asyncio.Event().wait()
+            return True, ""  # pragma: no cover
+
+        app._restore_preset = slow_restore  # type: ignore[method-assign]
+        task = asyncio.create_task(app._undo_master_edits(1))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(app._changes) == 1
 
     def test_favouriting_pushes_change(self, tmp_path: Path) -> None:
         store = fav.Favorites(str(tmp_path / "f.db"))
