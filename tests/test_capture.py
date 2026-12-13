@@ -564,6 +564,43 @@ class TestBridgeValidatesNumberedReplies:
         assert bridge.read_preset(index) == _words(banks.Kind.PRESET, index)
         assert fake_out.sent == [list(m.preset_request(index))]
 
+    def test_a_damaged_late_reply_for_another_number_is_skipped(self) -> None:
+        """A corrupt frame that names another slot is not this read's reply.
+
+        A bad checksum still carries the slot it belongs to, so a late
+        damaged reply for slot 1 must not fail a read of slot 0 that is
+        still waiting for its own answer.
+        """
+        index = banks.region("P-RAM").first
+        damaged = bytearray(_frame(banks.Kind.PRESET, index + 1))
+        damaged[-2] ^= 0x01
+        bridge = b.MorpheusBridge(
+            _FakeIn([bytes(damaged), _frame(banks.Kind.PRESET, index)]),
+            _FakeOut(),
+            device_id=0,
+        )
+        assert bridge.read_preset(index) == _words(banks.Kind.PRESET, index)
+
+    def test_a_damaged_reply_for_this_number_still_raises(self) -> None:
+        index = banks.region("P-RAM").first
+        damaged = bytearray(_frame(banks.Kind.PRESET, index))
+        damaged[-2] ^= 0x01
+        bridge = b.MorpheusBridge(
+            _FakeIn([bytes(damaged)]), _FakeOut(), device_id=0
+        )
+        with pytest.raises(m.ProtocolError, match="checksum"):
+            bridge.read_preset(index)
+
+    def test_a_damaged_frame_with_no_number_still_raises(self) -> None:
+        """A wrong width names no slot, so it cannot be skipped as a late
+        reply; it is an error for the requested read."""
+        index = banks.region("P-RAM").first
+        whole = _frame(banks.Kind.PRESET, index)
+        padded = whole[:-1] + b"\x00" + whole[-1:]
+        bridge = b.MorpheusBridge(_FakeIn([padded]), _FakeOut(), device_id=0)
+        with pytest.raises(m.ProtocolError, match="566 bytes"):
+            bridge.read_preset(index)
+
     def test_a_late_reply_for_another_number_is_skipped(self) -> None:
         index = banks.region("P-RAM").first
         bridge = b.MorpheusBridge(

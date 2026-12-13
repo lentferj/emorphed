@@ -238,8 +238,10 @@ class MorpheusBridge:
         :class:`emu.messages.ProtocolError`; it is never returned as a
         capture. ``expected_number`` rejects a late reply for another
         index by skipping it inside the same deadline, not by restarting
-        the timeout. Commands that are not numbered records keep their
-        previous handling exactly.
+        the timeout; a damaged or unsupported reply that names another
+        index is skipped for the same reason, while one whose index is
+        unknown or is the requested one is an error. Commands that are not
+        numbered records keep their previous handling exactly.
         """
         numbered = wanted in records.KIND_BY_COMMAND
         self._drain()
@@ -256,26 +258,52 @@ class MorpheusBridge:
             if packet.device != self.device_id:
                 continue
             if numbered:
-                decoded = records.decode_frame(message[0])
-                if decoded.category == records.RECORD:
-                    if decoded.record is None:  # pragma: no cover
-                        raise m.ProtocolError(
-                            "a record verdict carried no record"
-                        )
-                    if (
-                        expected_number is not None
-                        and decoded.record.index != expected_number
-                    ):
-                        continue
+                if self._accept_numbered(message[0], expected_number):
                     return packet
-                if decoded.category in (
-                    records.MALFORMED,
-                    records.UNSUPPORTED,
-                ):
-                    raise m.ProtocolError(decoded.detail)
                 continue
             return packet
         raise TimeoutError(self._silence_means(wanted))
+
+    def _accept_numbered(
+        self, frame: bytes, expected_number: int | None
+    ) -> bool:
+        """Whether one whole frame is the numbered record this read wants.
+
+        ``False`` means "somebody else's reply, keep waiting". A genuine
+        damaged or unsupported frame for the requested slot raises
+        :class:`emu.messages.ProtocolError` instead of being skipped, while
+        one that names a different index is a damaged late reply and is
+        skipped like any other late answer.
+        """
+        decoded = records.decode_frame(frame)
+        if decoded.category == records.RECORD:
+            if decoded.record is None:  # pragma: no cover
+                raise m.ProtocolError("a record verdict carried no record")
+            # A late reply to an earlier request is somebody else's answer.
+            return (
+                expected_number is None
+                or decoded.record.index == expected_number
+            )
+        if decoded.category not in (records.MALFORMED, records.UNSUPPORTED):
+            return False
+        if self._another_slots_reply(decoded, expected_number):
+            return False
+        raise m.ProtocolError(decoded.detail)
+
+    @staticmethod
+    def _another_slots_reply(
+        decoded: records.DecodedFrame, expected_number: int | None
+    ) -> bool:
+        """Whether a refused frame names a slot other than the wanted one.
+
+        A frame that names no slot cannot be dismissed as somebody else's
+        reply, so only a decoded index that differs counts.
+        """
+        return (
+            expected_number is not None
+            and decoded.index is not None
+            and decoded.index != expected_number
+        )
 
     def _silence_means(self, wanted: int) -> str:
         """Why nothing came back. Never picks one reason."""
@@ -375,7 +403,10 @@ class MorpheusBridge:
         )
         return packet.words()
 
-    #: Raised when a midimap dump comes back with fewer than 360 words.
+    #: Raised when a midimap reply is not one whole 730-byte frame. The
+    #: wording keeps the legacy "short dump" name, but the trigger is now
+    #: any width that is not the documented one -- short or long -- because
+    #: a numbered reply is decoded whole before its words are returned.
     #: Subclasses the exception families a caller is likely to catch for a
     #: malformed reply or a missing card, so a test asserting either
     #: ``TimeoutError`` or ``m.ProtocolError`` (a ``ValueError``) matches.
@@ -392,9 +423,11 @@ class MorpheusBridge:
         A request for a card midimap (16-31) with no card fitted is
         *ignored outright* by the unit, which ordinarily means silence and
         a timeout. Some units instead answer with a truncated frame; a
-        body shorter than the full 360 words is the manual's no-card case,
-        so such a dump raises with that wording rather than returning a
-        short list that a caller would slice the wrong way.
+        reply that is not one whole 730-byte frame raises
+        :class:`_ShortMidimapDump`, which names a short reply as one
+        possible meaning of no card fitted and a damaged transfer as
+        another, rather than returning a short list a caller would slice
+        the wrong way.
         """
         if not 0 <= index <= 31:  # noqa: PLR2004
             raise m.ProtocolError(
