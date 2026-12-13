@@ -767,7 +767,112 @@ Evidence status: observed locally in files -- native numbered frames carry
 data-format version `01` and the three exact widths; synthetic tests cover
 repeated indices, SMF refusal, checksum/width/version/product refusals,
 policy parity, snapshot immutability, thread separation, cancellation and
-borrowed/owned store lifetime. **Not observed:** whether captured bodies
-equal a real unit's stored data, whether `PRESET_GAP` is adequate for
-hyperpreset sweeps, and the unit's behaviour on versions other than `01`.
-Those are open in `TODO.md`.
+borrowed/owned store lifetime. **Not observed at the time:** whether
+captured bodies equal a real unit's stored data, whether `PRESET_GAP` is
+adequate for hyperpreset sweeps, and the unit's behaviour on versions other
+than `01`. The first of those was closed by the hardware run recorded in
+section 26.
+
+## 26. The library wave on real hardware (2026-12-13)
+
+**Source: `make test-hardware`, `morphcli db-capture`, `morphcli backup
+save`, and `tools/bench_midimap_write.py`, run against one unit.** ROM
+2.103, SysEx device ID 0, card fitted. The unit was initialised at the
+front panel first; before that it answered nothing on any port at any
+device ID, and no cause was inferred from that silence.
+
+**The safety snapshot, and what it proves.** `db-capture` over P-RAM,
+P-CARD, H-RAM, H-CARD, M-RAM and M-CARD stored 544 records -- 256 presets,
+256 hyperpresets, 32 midimaps -- with no failed and no unattempted slot.
+Every captured preset body was then decoded with `messages.from_words` and
+compared with the 256 preset backup envelopes written by `backup save` in
+the same session: **256 identical, 0 differing**. A capture is therefore
+shown to carry the same words a backup carries, on this unit, for presets.
+The hyperpreset and midimap bodies are covered by the same frame
+validation but have no envelope to compare against, so that half remains
+argued rather than compared.
+
+**The bridge checks, against real frames.** All 544 frames passed the
+`01`-only version check, the exact-width check and the checksum check the
+bridge and importer now enforce. `read_preset(0)` was one 566-byte frame
+with a matching checksum and 278 words; `preset_bank_request(0)` was 128
+frames of 566 bytes with checksums on all 128. No 674-byte frame appeared,
+so the framing question did not arise on this unit.
+
+**Pacing.** The gap sweep answered at every gap it offers (0, 25, 50, 75,
+100, 150, 250 ms) and reported no first-unanswered gap; a 544-request
+capture at `PRESET_GAP` = 100 ms ran without a timeout. `PRESET_GAP` stays
+labelled a guess: this says 100 ms worked, not what the minimum is, and
+nothing about hyperpresets or midimaps specifically.
+
+**The store.** `TestHardwareStore` changed midimap 0 offset 0 (45 -> 65),
+stored, read back equal, restored (65 -> 45) and read back equal.
+`bench_midimap_write.py --store 0` then performed the same store with a
+typed second confirmation and read back **360/360** words agreeing. The
+store step is no longer unexercised on hardware; persistence across a
+power cycle is still the manual observation of TODO item 6.
+
+**A finding the run did not expect.** All sixteen RAM midimaps held one
+identical map, and it is not `mm.DEFAULT_WORDS`: 13 of 360 words differ,
+the twelve name characters and offset 347 ("FX B Parm Vals", 0 against the
+committed 1). The committed capture came from this slot family in October,
+so the December init replaced it -- or the ROM's own default differs from
+that capture. Either way `DEL` on this unit would write a map the unit does
+not currently hold. The new name is deliberately not recorded (E-mu's
+content); the question is open in `TODO.md`.
+
+## 27. The preset send: library rows back to RAM (2026-12-13)
+
+**Source: the manual's `Preset Data` frame shape and the family's send
+pattern in `../tg500ed`.** tg500ed's library screen hands its visible rows
+to a project `Sender` (`vinsynlib`'s `send_handler` seam); the handler
+plans every target, takes a targeted safety copy, writes through a gated
+`WriteSession` with a read-back, and keeps an inverse per write. emorphed
+copies that shape with one difference: the MIDI work runs in a worker,
+because this project's rule is that only workers talk to the device.
+
+**The frame.** `messages.preset_data` mirrors `midimap_data`:
+`F0 18 0C dd 01 01 nn 0n <556-byte body> cs F7`, 566 bytes, 278 words.
+The command, version and address bytes are the ones the read path already
+parses; the builder is the only new spelling. A frame built by it re-imports
+as one whole record, which is how the builder was checked against real data.
+
+**The fence, in the order it runs.** Plan the whole selection before any
+I/O (non-preset rows, `P-ROM`/`P-CARD`, duplicate targets and overruns
+refuse); read every target and save its words into
+`backups/safety/pre-library-send-<random>/`; write one frame per slot,
+paced by `PRESET_GAP`, and read the slot back; report only agreeing
+read-backs and push one `PresetChange` per agreed write for `z`/`Z`. A
+failed read or copy refuses the send with nothing written. A bare timeout
+stops the sweep and names the unattempted slots. `db-send` requires
+`--yes` for a live run; `--dry-run` prints the plan and opens nothing. The
+app requires the armed write gate.
+
+**Only `P-RAM`.** `P-ROM` is fixed and `P-CARD` is marked not writable, so
+`bridge.send_preset` refuses both before sending. Whether the unit accepts
+a card write is unmeasured; TODO item 10 holds the bench.
+
+**The hardware proof (one slot).** RAM 0 held the factory default (identical
+to ROM 0) before the run. The first 128-slot favourite bank of the user's
+own file was read offline, its slot-0 body rebuilt into a one-frame `.syx`
+with `preset_data`, imported into a scratch library, and sent with
+`morphcli db-send --yes`. The CLI reported `sent 1, failed 0, unattempted 0`
+and a safety directory. The unit's RAM 0 then read back **identical to the
+file's body** and different from the factory default. The safety copy was
+loaded from its envelope, checked equal to the pre-send words, sent back,
+and read back equal; RAM 0 was again identical to ROM 0. So write, read-back
+and the safety-copy round trip are observed on one slot; a 128-row run, a
+mid-run cancel and a hardware read-back disagreement are not.
+
+**Test leakage found and fixed.** The UI send test wrote its safety copies
+into the real `backups/safety` tree (demo data). The test now points
+`emu.backup.default_dir` at its temporary directory; the leaked demo
+directories were removed. The app itself still writes to the real tree,
+which is the point of a safety copy.
+
+**Tests.** 25 unit tests for the frame, the bridge refusal, planning and
+execution; five CLI tests (dry run writes and creates nothing, missing
+`--yes` is a usage refusal, a demo send leaves a safety copy, a ROM row
+refuses the selection, the source filter narrows it); two UI tests (locked
+gate writes nothing; an armed send writes and `Z` restores). The suite is
+702 passed, 10 skipped.

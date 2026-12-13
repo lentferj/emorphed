@@ -8,29 +8,86 @@ What is open. *How* anything was resolved goes in
 
 ## Patch library wave, 2026-12-12
 
-**Status: synthetic only.** A computer-side patch library (import, capture,
-browse, annotations, duplicate clean-up) now ships through
-`vinsynlib.syxdb`; see `docs/LIBRARY.md`. Every test is synthetic and no
-unit was involved. Nothing in this wave sends, selects, previews or restores
-hardware.
+**Status: synthetic except the one-slot send proof (2026-12-13).** A
+computer-side patch library (import, capture, browse, annotations, duplicate
+clean-up) now ships through `vinsynlib.syxdb`; see `docs/LIBRARY.md`. The
+send path writes preset bodies back to RAM presets, and exactly one slot was
+proved on a unit (below). Nothing in this wave selects a sound, previews or
+auditions; `P-ROM` and `P-CARD` are not send targets.
 
 Open, and needing a human with a unit:
 
-- **Capture bodies against a real unit.** A capture validates framing,
-  exact width, seven-bit bytes and checksum. Whether a real unit's stored
-  bodies equal what a backup would hold is *transcribed and derived*, not
-  observed. One RAM preset, one hyperpreset and one stored midimap per
-  region, printed as byte/checksum counts, would close this.
+- **Preset send — OBSERVED 2026-12-13, one slot.** `db-send` wrote one body
+  from the user's own file to RAM 0 (then the factory default), read it back
+  equal, and the safety copy was restored and read back equal, leaving RAM 0
+  the factory default. A whole-selection run (128 rows), a cancel mid-run and
+  a failed read-back on hardware are still unobserved.
+
+- **Capture bodies against a real unit — OBSERVED 2026-12-13.** A
+  `db-capture` of all six regions stored 544 records with no failure, and
+  all 256 captured preset bodies decoded to words identical to the 256
+  preset backup envelopes taken in the same run, word for word. See
+  "Bench run, 2026-12-13" below. Whether another unit's stored bodies
+  agree with its own backups is still unobserved.
 - **Pacing for hyperpreset and midimap sweeps.** `PRESET_GAP` remains a
   guess made from the manual's advice about preset data in the other
   direction. The library applies it conservatively to every kind; whether
-  it is enough (or too slow) is unmeasured.
-- **Data-format version `01`.** Native local dumps carry it and the library
-  stores only that version. The manual does not describe another; rejecting
-  other versions is a deliberate conservative choice, not an observed
-  refusal by the unit.
+  it is enough (or too slow) is unmeasured per kind. The 2026-12-13
+  capture used 100 ms across 544 requests with no timeout, and the gap
+  sweep answered at every gap offered (0-250 ms), but that is evidence,
+  not a tolerance curve.
+- **Data-format version `01` — OBSERVED for this unit (ROM 2.103).** Every
+  one of the 544 frames captured on 2026-12-13 carried version `01` and a
+  matching checksum. Rejecting any other version is still a conservative
+  choice: no other version was offered by the unit.
 - **SMF support.** Refused on purpose. A real event/VLQ/continuation parser
   is not in this window and would need its own evidence.
+
+## Bench run, 2026-12-13 — first hardware contact for the library wave
+
+**Status: the unit answered.** Everything below is an observation on one
+unit, not a test suite result. ROM **2.103**, SysEx device ID **0**, card
+fitted, on a U6MIDI Pro output/input pair; the connection had moved from
+the remembered port, so `config.toml` was corrected. The unit had to be
+initialised at the front panel before it answered at all: before that,
+all sixteen device IDs on every bidirectional port were silent, which is
+exactly the inconclusive list `connect()` prints, and none of it was
+diagnosed from here.
+
+`make test-hardware`: **10 passed** in 55.7 s. Named replies 384 preset /
+256 hyperpreset / 32 midimap; `read_preset(0)` as one 566-byte frame with
+a matching checksum and 278 words; `preset_bank_request(0)` as 128 frames
+of 566 bytes with checksums 128/128, so the 674-byte framing question of
+item 1 did not arise on this unit.
+
+- **A library capture equals a backup, word for word.** Capturing P-RAM,
+  P-CARD, H-RAM, H-CARD, M-RAM and M-CARD stored **544** records (256
+  presets, 256 hyperpresets, 32 midimaps) with 0 failures and 0
+  unattempted slots. All **256** captured preset bodies decoded to words
+  identical to the 256 preset backup envelopes written in the same run.
+  The library's "a captured body is the stored body" claim is now
+  observed, not inferred. The snapshot lives outside the checkout:
+  `~/.local/share/emorphed/snapshots/library-2026-12-13.db`.
+- **The store and its restore read back.** The suite's store step wrote
+  one benign name character to midimap 0 (45 -> 65), stored, read back
+  equal, restored (65 -> 45) and read back equal. The bench tool then
+  stored the map to location 0 with a second confirmation and read back
+  **360/360** words agreeing. Persistence across a power cycle is still
+  the human step item 6 describes; nothing here substitutes for it.
+- **`DEL` would not write this unit's current map.** All sixteen RAM
+  midimaps now hold one identical map. It differs from `mm.DEFAULT_WORDS`
+  in **13 of 360 words**: the twelve name characters and offset 347
+  ("FX B Parm Vals", 0 against the committed 1). The committed default was
+  captured from this same slot family in October; the December init has
+  replaced it. So on this unit `DEL` would install a map the unit does not
+  currently hold. Whether the committed capture is still the ROM's own
+  factory default is a decision for a human, and the new name is not
+  written down here (E-mu's content). **Open.**
+- **Pacing.** The gap sweep answered at every gap it offers, 0.0 through
+  250.0 ms, with no first-unanswered gap, and the 544-request capture ran
+  at `PRESET_GAP` (100 ms) without a timeout. That is evidence for preset
+  reads, not a tolerance curve, and the hyperpreset/midimap minimum is
+  still unmeasured (item 3).
 
 ## Status, 2026-09-20 (first session)
 
@@ -204,8 +261,8 @@ No code change is pending on this answer.
 
 ## 3. `PRESET_GAP` is a guess
 
-**Status:** open — first measurement taken 2026-10-15 (one observation);
-bench-ready sweep (U5), run by a human.
+**Status:** open — first measurement 2026-10-15 (one observation), gap
+sweep run 2026-12-13 on ROM 2.103; still a policy, not a tolerance curve.
 
 The manual warns that sending presets to the unit needs roughly 100 ms
 between them or the input buffer clogs, and offers a SysEx Packet Delay
@@ -232,6 +289,14 @@ selection, no Program Change. It does not change `bridge.PRESET_GAP`;
 the number stays labelled a guess in the code until a human records the
 sweep. Run `make test-hardware` and record the observation. **Bench-ready;
 run by a human.**
+
+**Run 2026-12-13 (ROM 2.103).** Every gap the sweep offers was answered --
+0.0, 25, 50, 75, 100, 150 and 250 ms -- with `first unanswered -1.0 ms`,
+i.e. no gap failed. In the same session a 544-request capture at
+`PRESET_GAP` (100 ms) completed with no timeout. The read direction is
+therefore exercised well past the 100 ms in use, on this unit, for
+presets. That still does not say how far it can be pushed, and it says
+nothing about the hyperpreset or midimap minimum.
 
 ## 4. Hyperpresets and midimaps are read but not browsed
 
@@ -288,8 +353,11 @@ alike go ahead only after a successful backup this session. Every write is read 
 and **only an agreed
 read-back is logged**, and `z`/`Z` undo through the UndoLog. Whole-map writes
 (the store `s` and the reset `DEL`) are now one `MidimapChange` each in that
-log, restored by one `z` as a backed-up, read-back store (the store itself
-remains unverified on hardware).
+log, restored by one `z` as a backed-up, read-back store. **The store was
+run on the unit 2026-12-13** (`TestHardwareStore`, and the bench tool with
+`--store 0`): the stored dump read back 360/360 words, and the restore read
+back equal to the original; see "Bench run, 2026-12-13" above. Persistence
+across a power cycle is still the human observation this item wants.
 
 **The editor's real surface.** The 360 words are grouped into the map's
 sections -- **Name**, **Channel 1** … **Channel 16**, **Global / Effects** --
@@ -733,6 +801,21 @@ is not a display channel. That was fixed before the useful run.
 **Blocked on:** nothing; the earlier 2026-10-15 bench had not driven the
 select step (selecting moves the unit) and established no card number, so
 it is superseded by this measurement.
+
+## 10. Card presets are marked not writable; a write is unmeasured
+
+**Status:** open — a decision, not a bug; needs a unit with a card.
+
+`emu/banks.py` marks `P-CARD` `writable=False`, and `bridge.send_preset`
+refuses a non-writable region before sending, so the library send targets
+RAM only. That is the conservative choice: no hardware observation says
+whether the unit accepts a `Preset Data` frame addressed at 256-383 and
+stores it on the card.
+
+The one-slot send proof (2026-12-13) covered RAM 0 only. A card write bench
+would be: back up one card preset, send its own body back to the same
+index, read it back, compare with the frame sent. Until that is run, the
+marker stays `False` and the refusal stays in place.
 
 ---
 
