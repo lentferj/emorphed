@@ -75,8 +75,13 @@ class TestTheStagedSource:
 
 
 class _Outcome:
-    def __init__(self, failures: list[object]) -> None:
+    def __init__(
+        self,
+        failures: list[object],
+        unattempted: list[banks.Slot] | None = None,
+    ) -> None:
         self.failures = failures
+        self.unattempted = list(unattempted or ())
 
 
 class _Failure:
@@ -89,3 +94,36 @@ def test_failure_pairs_flatten_the_outcome() -> None:
     slot = banks.slot("P-RAM", 3)
     outcome = _Outcome([_Failure(slot, "checksum")])
     assert failure_pairs(outcome) == [(3, "checksum")]
+
+
+def test_failure_pairs_report_the_region_number_not_the_sysex_index() -> None:
+    """A card slot 0 is slot 0, not the kind-specific index 16.
+
+    The shared report labels rows with the number the importer and the
+    screen store, so the SysEx index would mislabel every region but the
+    first in its kind.
+    """
+    slot = banks.slot("M-CARD", 0)
+    assert slot.index != 0  # the case is only meaningful while they differ
+    outcome = _Outcome([_Failure(slot, "no card fitted")])
+    assert failure_pairs(outcome) == [(0, "no card fitted")]
+
+
+def test_unattempted_slots_collapse_into_one_sentence() -> None:
+    """The screen joins every pair into one line, so a tail must be one pair.
+
+    A timeout at RAM preset 1 used to add 127 identical entries to that
+    line.
+    """
+    tail = [banks.slot("P-RAM", number) for number in range(1, 128)]
+    outcome = _Outcome([], unattempted=tail)
+    pairs = failure_pairs(outcome)
+    assert len(pairs) == 1
+    slot, sentence = pairs[0]
+    assert slot == 1
+    assert "127 slot(s)" in sentence
+    assert "not attempted" in sentence
+
+
+def test_a_clean_sweep_names_nothing() -> None:
+    assert failure_pairs(_Outcome([])) == []

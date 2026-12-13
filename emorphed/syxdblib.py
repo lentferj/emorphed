@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vinsynlib.ui.library import CaptureItem
 
-__all__ = ["SlotNote", "StagedCaptureSource"]
+__all__ = ["SlotNote", "StagedCaptureSource", "failure_pairs"]
 
 
 @dataclass(frozen=True)
@@ -98,8 +98,30 @@ class StagedCaptureSource:
 
 
 def failure_pairs(outcome: Any) -> list[tuple[int, str]]:
-    """Flatten one capture outcome's failures into the screen's shape."""
-    return [
-        (failure.slot.index, str(failure.reason))
+    """Flatten one capture outcome's failures into the screen's shape.
+
+    The slot is the region-local number, like every other place that stores
+    or reports one -- never the kind-specific SysEx index, which would
+    mislabel every region but the first in its kind.
+
+    Unattempted slots collapse into **one** pair, because the screen joins
+    every pair into a single status line: a per-slot entry turned a timeout
+    at RAM preset 1 into a line with one entry per remaining slot, all
+    saying the same thing. The pair's slot is where the sweep stopped, so
+    the sentence still says which slot onward was never read.
+    """
+    pairs = [
+        (failure.slot.number, str(failure.reason))
         for failure in getattr(outcome, "failures", ())
     ]
+    unattempted = tuple(getattr(outcome, "unattempted", ()))
+    if unattempted:
+        first = unattempted[0]
+        pairs.append(
+            (
+                first.number,
+                f"{len(unattempted)} slot(s) from here were not attempted: "
+                f"the sweep stopped",
+            )
+        )
+    return pairs

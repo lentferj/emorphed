@@ -77,7 +77,11 @@ from emorphed.screens import (
     PromptScreen,
     ReportScreen,
 )
-from emorphed.syxdblib import SlotNote, StagedCaptureSource
+from emorphed.syxdblib import (
+    SlotNote,
+    StagedCaptureSource,
+    failure_pairs,
+)
 from emorphed.syxdbui import EmuLibraryScreen
 from emorphed.text import literal
 from emu import backup as bkmod
@@ -813,7 +817,8 @@ class EmorphedApp(App[None]):
         if not outcome.records:
             self._say_on(
                 screen,
-                f"nothing captured; {len(outcome.failures)} slot(s) failed",
+                f"nothing captured; {len(outcome.failures)} slot(s) failed, "
+                f"{len(outcome.unattempted)} not attempted",
                 refused=True,
             )
             return
@@ -869,14 +874,7 @@ class EmorphedApp(App[None]):
                     source_label=captured.slot.region.id,
                 )
             )
-        failures: list[tuple[int, str]] = [
-            (failure.slot.number, str(failure.reason))
-            for failure in outcome.failures
-        ]
-        failures.extend(
-            (slot.number, "not attempted: the sweep stopped")
-            for slot in outcome.unattempted
-        )
+        failures = failure_pairs(outcome)
         busy = screen.refuse_if_busy()
         if busy is not None:
             self._say_on(screen, busy, refused=True)
