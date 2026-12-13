@@ -154,6 +154,47 @@ def _insert(store: Any, *, slot: int, name: str) -> None:
 
 
 class TestSend:
+    async def test_undo_refuses_when_the_safety_copy_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed safety copy must leave the preset as the send left it."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        store = libdb.store(":memory:")
+        try:
+            _insert(store, slot=0, name="Alpha")
+            app = _app(library_store=store)
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                app._gate.armed = True
+                await pilot.press("i")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ConfirmScreen)
+                )
+                await pilot.press("y")
+                device = cast(Any, app.device)
+                await _until(
+                    pilot,
+                    lambda: len(device.preset_writes) == 1,
+                )
+                await _until(pilot, lambda: not app._active_workers)
+                sent = list(device.read_preset(0))
+
+                def refuse(*_args: Any, **_kwargs: Any) -> None:
+                    raise OSError("disk full")
+
+                monkeypatch.setattr("emu.backup.save_preset", refuse)
+                await app.action_undo_all()
+                await pilot.pause()
+                assert device.read_preset(0) == sent
+                text = str(app.query_one("#status", Static).render())
+                assert "safety copy failed" in text, text
+                # The entry was not consumed: it can be retried later.
+                assert any(
+                    isinstance(change, PresetChange) for change in app._changes
+                )
+        finally:
+            store.close()
+
     async def test_a_locked_gate_refuses_and_writes_nothing(self) -> None:
         store = libdb.store(":memory:")
         try:
@@ -208,7 +249,7 @@ class TestSend:
                     if isinstance(change, PresetChange)
                 )
                 assert preset_changes == 2  # noqa: PLR2004
-                app.action_undo_all()
+                await app.action_undo_all()
                 await pilot.pause()
                 assert device.read_preset(0) == before[0]
                 assert device.read_preset(1) == before[1]

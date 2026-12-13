@@ -535,7 +535,7 @@ class TestUndoPins:
 
         app.notify_status = capture  # type: ignore[method-assign]
         app._busy_gate.refuse("busy")
-        app.action_undo()
+        asyncio.run(app.action_undo())
         assert ("busy", True) in said
 
     def test_favouriting_pushes_change(self, tmp_path: Path) -> None:
@@ -1009,7 +1009,7 @@ class TestMidimapParamUndo:
             seeded_old = _seed_midimap()[param - mm.PARAM_BASE]
 
             writes_before2 = len(device.parameter_writes)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.parameter_writes) - writes_before2 == 1
@@ -1022,14 +1022,14 @@ class TestMidimapParamUndo:
             # a second undo writes nothing more and reports nothing to undo
             said2 = _capture(app)
             writes_before3 = len(device.parameter_writes)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.parameter_writes) == writes_before3
             assert any("nothing to undo" in m for m, _ in said2), said2
 
             # z then Z does not re-apply the nudged value
-            app.action_undo_all()
+            await app.action_undo_all()
             await _settle(app, pilot)
             await pilot.pause()
             assert device.read_parameter(param) == seeded_old
@@ -1148,7 +1148,7 @@ class TestMidimapNameWrite:
             await pilot.pause()
             # undo restores the previous name, through the same gate
             writes_before2 = len(device.parameter_writes)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.parameter_writes) - writes_before2 == 12
@@ -1168,7 +1168,7 @@ class TestMidimapNameWrite:
             app._gate.toggle()  # lock again
             writes_before = len(device.parameter_writes)
             said = _capture(app)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.parameter_writes) - writes_before == 0
@@ -1411,7 +1411,7 @@ class TestGroupPUndoAndReadback:
 
             said = _capture(app)
             writes_before = len(device.parameter_writes)
-            app.action_undo_all()
+            await app.action_undo_all()
             await pilot.pause()
             assert len(app._changes) == 1
             assert any("could not be applied" in m for m, _ in said), said
@@ -1422,7 +1422,7 @@ class TestGroupPUndoAndReadback:
             # a later undo applies the remaining one
             said2 = _capture(app)
             writes_before2 = len(device.parameter_writes)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.parameter_writes) == writes_before2 + 1
@@ -1454,7 +1454,7 @@ class TestGroupPUndoAndReadback:
             app._gate.toggle()  # lock
             said = _capture(app)
             writes_before = len(device.parameter_writes)
-            app.action_undo()
+            await app.action_undo()
             await pilot.pause()
             assert len(device.parameter_writes) == writes_before
             assert any("write gate is locked" in m for m, _ in said), said
@@ -1554,7 +1554,7 @@ class TestChannelPreset:
             await _settle(app, pilot)
             await pilot.pause()
             before = len(device.parameter_writes)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert device.parameter_writes[before:] == [
@@ -1970,7 +1970,7 @@ class TestMidimapStoreUndo:
             assert len(device.midimap_stores) - stores_before == 1
 
             stores_before2 = len(device.midimap_stores)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.midimap_stores) - stores_before2 == 1
@@ -1981,7 +1981,7 @@ class TestMidimapStoreUndo:
             # a second undo does nothing
             stores_before3 = len(device.midimap_stores)
             said = _capture(app)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.midimap_stores) == stores_before3
@@ -2014,7 +2014,7 @@ class TestMidimapStoreUndo:
             assert len(device.midimap_stores) - stores_before == 1
 
             stores_before2 = len(device.midimap_stores)
-            app.action_undo()
+            await app.action_undo()
             await _settle(app, pilot)
             await pilot.pause()
             assert len(device.midimap_stores) - stores_before2 == 1
@@ -2061,7 +2061,7 @@ class TestMidimapStoreUndo:
             app._gate.toggle()  # lock
             said = _capture(app)
             stores_before2 = len(device.midimap_stores)
-            app.action_undo()
+            await app.action_undo()
             await pilot.pause()
             assert len(device.midimap_stores) == stores_before2
             assert any("write gate is locked" in m for m, _ in said), said

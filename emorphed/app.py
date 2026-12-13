@@ -56,7 +56,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -1202,7 +1202,11 @@ class EmorphedApp(App[None]):
             self._apply_parameter(offset, value)
 
         def _on_undo(count: int | None) -> None:
-            self._undo_master_edits(count)
+            # The undo body awaits a preset-restore worker, so it runs as a
+            # task on the loop rather than blocking this key handler.
+            self.run_worker(
+                self._undo_master_edits(count), group="undo", exclusive=True
+            )
 
         ui_kwargs: dict[str, Any] = {
             "on_edit": _on_edit,
@@ -2145,40 +2149,78 @@ class EmorphedApp(App[None]):
             with contextlib.suppress(Exception):
                 top.say(sentence, refused=refused)
 
-    def action_undo(self) -> None:
-        self._undo_master_edits(1)
+    async def action_undo(self) -> None:
+        await self._undo_master_edits(1)
 
-    def action_undo_all(self) -> None:
-        self._undo_master_edits(None)
+    async def action_undo_all(self) -> None:
+        await self._undo_master_edits(None)
 
-    def _restore_preset(self, index: int, words: tuple[int, ...]) -> bool:
+    async def _restore_preset(
+        self, index: int, words: tuple[int, ...]
+    ) -> tuple[bool, str]:
         """Put one preset back (one send), with a read-back.
 
-        A best-effort safety copy of the current slot is taken first, then
-        the frame is sent and the slot re-read; ``z`` is the confirmation,
-        so this is not logged again. Returns ``False`` without sending when
-        the gate is locked, when busy, or when the exchange cannot be
-        acquired.
+        The device work runs in a worker, and this awaits it: the slot is
+        read and safety-copied before the write, the frame is sent, and the
+        slot is re-read. Nothing is sent when the gate is locked, when
+        busy, when the exchange cannot be acquired, or when the safety copy
+        cannot be completed. ``z`` is the confirmation, so this is not
+        logged again; the caller re-pushes the undo record on ``False``.
         """
         refusal = self._editor.gate.refuse()
         if refusal is not None:
             self.notify_status(refusal, refused=True)
-            return False
+            return False, refusal
         if self._busy or not self._exchange.acquire(blocking=False):
             self.notify_status("busy", refused=True)
-            return False
+            return False, "busy"
+        worker = self._restore_preset_worker(index, words)
+        self._active_workers.add(id(worker))
+        try:
+            ok, sentence = cast(tuple[bool, str], await worker.wait())
+        except Exception as exc:  # WorkerFailed or an unexpected fault
+            ok, sentence = False, f"restore preset {index:03d}: {exc}"
+        finally:
+            self._active_workers.discard(id(worker))
+        self.notify_status(sentence, refused=not ok)
+        return ok, sentence
+
+    @work(thread=True)
+    def _restore_preset_worker(
+        self, index: int, words: tuple[int, ...]
+    ) -> tuple[bool, str]:
+        """Read, safety-copy, send and read back one preset (thread)."""
         ok = False
         sentence = ""
         try:
             with self._busy_gate:
-                with contextlib.suppress(Exception):
+                try:
                     current = list(self.device.read_preset(index))
-                    bkmod.save_preset(
+                except _BRIDGE_ERRORS as exc:
+                    raise ValueError(
+                        f"cannot read the current preset; nothing sent: {exc}"
+                    ) from exc
+                if len(current) != msg.PRESET_WORDS:
+                    raise ValueError(
+                        f"the slot read {len(current)} words, not "
+                        f"{msg.PRESET_WORDS}; nothing sent"
+                    )
+                try:
+                    record = bkmod.save_preset(
                         current,
                         device_id=self.device.device_id,
                         slot=index,
                         directory=self._backup_dir(),
                         source="emorphed (preset undo)",
+                    )
+                except Exception as exc:
+                    raise ValueError(
+                        f"the safety copy failed; nothing sent: {exc}"
+                    ) from exc
+                error = getattr(record, "error", "")
+                if error:
+                    raise ValueError(
+                        f"the safety copy failed; nothing sent: {error}"
                     )
                 self.device.send_preset(index, list(words))
                 stored = list(self.device.read_preset(index))
@@ -2203,8 +2245,11 @@ class EmorphedApp(App[None]):
                 )
         finally:
             self._exchange.release()
-        self.notify_status(sentence, refused=not ok)
-        return ok
+            try:
+                self._active_workers.discard(id(get_current_worker()))
+            except Exception:  # noqa: S110
+                pass
+        return ok, sentence
 
     def _restore_midimap(self, index: int, words: tuple[int, ...]) -> bool:  # noqa: C901
         """Restore a whole map to ``index`` (one store).
@@ -2338,9 +2383,14 @@ class EmorphedApp(App[None]):
                 f"({agreed}/{total} words agree)",
             )
 
-    def _undo_master_edits(self, count: int | None = None) -> None:  # noqa: C901, PLR0912, PLR0915
+    async def _undo_master_edits(self, count: int | None = None) -> None:  # noqa: C901, PLR0912, PLR0915
         # P2: refuse before consuming when the write gate is locked and the
         # batch contains a ParamChange or NameChange.
+        if self._busy:
+            # A preset restore holds the exchange while it awaits its
+            # worker; a second z must not plan against the same log.
+            self.notify_status("busy", refused=True)
+            return
         n = (
             len(self._changes)
             if count is None
@@ -2381,6 +2431,7 @@ class EmorphedApp(App[None]):
         channel_presets = 0
         midimaps = 0
         presets = 0
+        refusals: list[str] = []
         not_applied: list[Any] = []
         for record in taken:
             change = record.payload
@@ -2421,10 +2472,15 @@ class EmorphedApp(App[None]):
                 else:
                     not_applied.append(record)
             elif isinstance(change, PresetChange):
-                if self._restore_preset(change.index, change.words):
+                ok, why = await self._restore_preset(
+                    change.index, change.words
+                )
+                if ok:
                     presets += 1
                 else:
                     not_applied.append(record)
+                    if why:
+                        refusals.append(why)
         # Push back what was not applied, oldest-first.
         for record in reversed(not_applied):
             self._undo_log.push(record)
@@ -2461,8 +2517,13 @@ class EmorphedApp(App[None]):
                     f"; {len(not_applied)} could not be applied "
                     "-- press z again"
                 )
+                if refusals:
+                    msg += f" ({refusals[0]})"
+
         elif not_applied:
             msg = f"{len(not_applied)} could not be applied -- press z again"
+            if refusals:
+                msg += f" ({refusals[0]})"
         else:
             msg = "undid"
         self.notify_status(msg)
