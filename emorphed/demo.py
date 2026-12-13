@@ -23,13 +23,15 @@ bridge, so it is safe beside a session driving hardware.
 
 from __future__ import annotations
 
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
-from emu import banks, records
+from emu import banks, params, records
 from emu import messages as m
 from emu import midimap as mm
+from emu.bridge import MorpheusBridge
 
 __all__ = ["DemoDevice", "demo_name"]
 
@@ -182,11 +184,22 @@ class DemoDevice:
         self.selected: banks.Slot | None = None
         self.selected_log: list[tuple[banks.Slot, int]] = []
         self.selected_midimaps: list[int] = []
+        #: Auditions requested, in order: (channel, notes). The demo makes
+        #: no sound and opens no port, so this is the whole of what an
+        #: audition does here -- recorded for tests to check.
+        self.audition_log: list[tuple[int, tuple[int, ...]]] = []
         self.current_midimap: int | None = None
         #: Parameter requests observed, in order: param. Mirrors the
         #: scratch read's round trips so tests can count them.
         self.parameter_reads: list[int] = []
-        #: Midimap parameter writes observed, in order: (param, value).
+        #: Invented live buffers, independent of stored preset dumps.
+        self._preset_buffer: list[int] = [
+            (offset + 1) * 7 for offset in range(params.PRESET.count)
+        ]
+        self._hyper_buffer: list[int] = [
+            (offset + 1) * 11 for offset in range(params.HYPERPRESET.count)
+        ]
+        #: Parameter writes observed, in order: (param, value).
         self.parameter_writes: list[tuple[int, int]] = []
         #: Midimap stores observed, in order: (index, words).
         self.midimap_stores: list[tuple[int, list[int]]] = []
@@ -361,6 +374,31 @@ class DemoDevice:
         self.selected_midimaps.append(number)
         self.current_midimap = number
 
+    # --- the audition phrase ------------------------------------------
+
+    def audition(
+        self,
+        *,
+        channel: int | None = None,
+        notes: tuple[int, ...] | None = None,
+        velocity: int | None = None,
+    ) -> None:
+        """Record an audition. **The demo makes no sound.**
+
+        The same phrase and the same defaults as
+        :meth:`emu.bridge.MorpheusBridge.audition`, but nothing is sent and
+        nothing sleeps: the request is appended to :attr:`audition_log` as
+        ``(channel, notes)``. ``velocity`` is accepted for symmetry and is
+        not recorded -- the log is what a caller can check, and nothing
+        here plays.
+        """
+        self._tick()
+        chan = self.channel if channel is None else channel
+        phrase: tuple[int, ...] = (
+            MorpheusBridge.AUDITION_NOTES if notes is None else tuple(notes)
+        )
+        self.audition_log.append((chan, tuple(phrase)))
+
     # --- midimap reading and parameter writes -------------------------
 
     def read_midimap(
@@ -379,33 +417,60 @@ class DemoDevice:
         self.midimap_reads.append(index)
         return list(self._stored_midimap)
 
+    def _parameter_buffer(self, param: int) -> tuple[list[int], int] | None:
+        kind = params.kind_of(param)
+        if kind == params.PRESET.kind:
+            return self._preset_buffer, param - params.PRESET.base
+        if kind == params.HYPERPRESET.kind:
+            return self._hyper_buffer, param - params.HYPERPRESET.base
+        if kind == params.MIDIMAP.kind:
+            return self._midimap, param - params.MIDIMAP.base
+        return None
+
     def write_parameter(
         self, param: int, value: int, *, timeout: float | None = None
     ) -> None:
         self._tick()
-        _low = mm.PARAM_BASE
-        _high = mm.PARAM_BASE + len(mm.PARAMS) - 1
-        if not _low <= param <= _high:
+        target = self._parameter_buffer(param)
+        if target is None:
             raise m.ProtocolError(
-                f"param {param} is outside the midimap parameter range "
-                f"{_low}-{_high} (manual pp. 249-250)"
+                f"param {param} is outside the midimap (2048-2407), preset "
+                "(8192-8469) and hyperpreset (8704-8940) ranges (manual p.250)"
             )
         if not -0x2000 <= value <= 0x3FFF:  # noqa: PLR2004
             raise m.ProtocolError(
                 f"value {value} is outside the fourteen-bit range 0-0x3FFF "
                 f"(16383)"
             )
-        offset = param - 2048
-        self._midimap[offset] = value
+        buffer, offset = target
+        buffer[offset] = value
         self.parameter_writes.append((param, value))
 
     def read_parameter(self, param: int) -> int | None:
         self._tick()
         self.parameter_reads.append(param)
-        offset = param - 2048
-        if not 0 <= offset < len(self._midimap):
+        if param == params.COMPARE_MODE:
+            return 0  # Compare Off
+        target = self._parameter_buffer(param)
+        if target is None:
             return None
-        return self._midimap[offset]
+        buffer, offset = target
+        return buffer[offset]
+
+    def read_parameters(
+        self,
+        param_numbers: Sequence[int],
+        *,
+        cancel: threading.Event | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> list[int | None]:
+        """No pacing in demo mode; cancelled reads still occupy None slots."""
+        values: list[int | None] = [None] * len(param_numbers)
+        for index, number in enumerate(param_numbers):
+            if cancel is not None and cancel.is_set():
+                break
+            values[index] = self.read_parameter(number)
+        return values
 
     def read_scratch_params(self) -> list[int | None]:
         self._tick()

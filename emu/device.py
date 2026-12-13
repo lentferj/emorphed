@@ -83,9 +83,12 @@ class Device(Protocol):
     ) -> None: ...
 
     def read_parameter(self, param: int) -> int | None:
-        # Live scratch-map value via Parameter Request (0x02); NOT the
-        # stored midimap dump. See emu.bridge.MorpheusBridge.read_parameter.
+        # Live edit buffer via Parameter Request (0x02), not a stored dump.
         ...
+
+    def read_parameters(
+        self, param_numbers: Any, *, cancel: Any = None, sleep: Any = ...
+    ) -> list[int | None]: ...
 
     def read_scratch_params(self) -> list[int | None]:
         # Every midimap parameter (2048-2407) via Parameter Request.

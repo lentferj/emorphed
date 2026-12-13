@@ -40,11 +40,12 @@ Two things from the manual that the code has to respect:
 
 from __future__ import annotations
 
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from emu import banks, records
+from emu import banks, params, records
 from emu import config as cfg
 from emu import messages as m
 from emu import midimap as mm
@@ -53,6 +54,7 @@ from vinsynlib import midi
 __all__ = [
     "BANK_TIMEOUT",
     "DEFAULT_TIMEOUT",
+    "PARAM_GAP",
     "PRESET_GAP",
     "PROBE_TIMEOUT",
     "DeviceError",
@@ -84,6 +86,9 @@ BANK_TIMEOUT = 40.0
 #: direction; this is the same number used defensively, and it is a
 #: **guess** in this direction. Measuring it is a TODO item.
 PRESET_GAP = 0.100
+
+#: Delay between parameter reads: a guess until measured (TODO 12 / B5).
+PARAM_GAP = 0.01
 
 
 def _rtmidi() -> Any:
@@ -478,18 +483,17 @@ class MorpheusBridge:
     ) -> None:
         """Send one Parameter Data frame. Fire-and-forget, no reply.
 
-        ``param`` must be a midimap parameter, 2048-2407 (manual pp. 249-250);
-        ``value`` is fourteen bits, 0-0x3FFF. Out-of-range values are
-        refused; the manual's range is named in the message. ``timeout``
+        This edits the live/scratch object, not a stored one: midimap
+        2048-2407, preset 8192-8469 or hyperpreset 8704-8940 (manual p.250;
+        preset base p.229). Accept signed or raw fourteen-bit values
+        (-0x2000 through 0x3FFF). ``timeout``
         is accepted for symmetry with the other methods and is unused,
         because Parameter Data carries no reply to wait for.
         """
-        _low = mm.PARAM_BASE
-        _high = mm.PARAM_BASE + len(mm.PARAMS) - 1
-        if not _low <= param <= _high:
+        if params.kind_of(param) is None:
             raise m.ProtocolError(
-                f"param {param} is outside the midimap parameter range "
-                f"{_low}-{_high} (manual pp. 249-250)"
+                f"param {param} is outside the midimap (2048-2407), preset "
+                "(8192-8469) and hyperpreset (8704-8940) ranges (manual p.250)"
             )
         if not -0x2000 <= value <= 0x3FFF:  # noqa: PLR2004
             raise m.ProtocolError(
@@ -550,6 +554,11 @@ class MorpheusBridge:
     def read_parameter(self, param: int) -> int | None:
         """Read one parameter's live value via a Parameter Request (0x02).
 
+        Read the live object a parameter write edits, not a stored one:
+        midimap 2048-2407, preset 8192-8469 or hyperpreset 8704-8940
+        (manual p.250; preset base p.229). The only master parameter read
+        is Compare Mode (326, manual p.250); writing it is not offered.
+
         The manual's Midimap Request page (p.232) is explicit: "The scratch
         map is accessed by requesting MASTER settings or individual
         parameter requests." A parameter *write* (command 0x03, Parameter
@@ -567,12 +576,10 @@ class MorpheusBridge:
         midimap; silence means "no", and the caller treats ``None`` as
         "not available".
         """
-        _low = mm.PARAM_BASE
-        _high = mm.PARAM_BASE + len(mm.PARAMS) - 1
-        if not _low <= param <= _high:
+        if param != params.COMPARE_MODE and params.kind_of(param) is None:
             raise m.ProtocolError(
-                f"param {param} is outside the midimap parameter range "
-                f"{_low}-{_high} (manual pp. 249-250)"
+                f"param {param} is outside the midimap (2048-2407), preset "
+                "(8192-8469) and hyperpreset (8704-8940) ranges (manual p.250)"
             )
         try:
             packet = self.request(
@@ -594,6 +601,25 @@ class MorpheusBridge:
             # parameter.
             return None
         return body[2] | (body[3] << 7)
+
+    def read_parameters(
+        self,
+        param_numbers: Sequence[int],
+        *,
+        cancel: threading.Event | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> list[int | None]:
+        """Read in order, leaving None for silence and all cancelled reads."""
+        values: list[int | None] = [None] * len(param_numbers)
+        for index, number in enumerate(param_numbers):
+            if cancel is not None and cancel.is_set():
+                break
+            if index:
+                sleep(PARAM_GAP)
+                if cancel is not None and cancel.is_set():
+                    break
+            values[index] = self.read_parameter(number)
+        return values
 
     def read_scratch_params(
         self, *, timeout: float | None = None
@@ -684,6 +710,67 @@ class MorpheusBridge:
         self._out.send_message(list(frames[0]))
         time.sleep(PRESET_GAP)
         self._out.send_message(list(frames[1]))
+
+    # --- the audition phrase ------------------------------------------------
+
+    #: The phrase a verified library load previews: a plain major arpeggio.
+    #: Transcribed from the sibling projects -- the phrase tg500ed and rxved
+    #: use (ensqsqed's extra note-offs, see :meth:`audition`).
+    AUDITION_NOTES = (60, 64, 67, 72)
+    AUDITION_VELOCITY = 96
+    #: Seconds each note is held, and the gap between notes.
+    AUDITION_HOLD = 0.15
+    AUDITION_GAP = 0.02
+
+    def audition(
+        self,
+        *,
+        channel: int | None = None,
+        notes: tuple[int, ...] | None = None,
+        velocity: int | None = None,
+    ) -> None:
+        """Play the short audition phrase: note messages and nothing else.
+
+        **This drives sound only. It writes nothing** -- no parameter, no
+        preset, no midimap; the instrument's memory is untouched, and no
+        reply is expected or waited for.
+
+        ``channel`` defaults to this bridge's channel and is a wire value,
+        0-15 (CLAUDE.md rule 4), not a control-panel number. ``notes`` and
+        ``velocity`` default to the class constants above.
+
+        The phrase is one note-on, a hold, and that note's note-off, for
+        each note in turn, followed by Controller 123 (All Notes Off). The
+        closing note-offs are sent in a ``finally``, so **a mid-phrase
+        failure cannot leave a note hanging** -- a raise halfway through
+        the phrase still stops every note it started. The source is the
+        phrase tg500ed and rxved use; ensqsqed's extra note-offs are why
+        the explicit note-offs are here as well as the controller.
+        """
+        chan: int = self.channel if channel is None else channel
+        phrase: tuple[int, ...] = (
+            self.AUDITION_NOTES if notes is None else notes
+        )
+        hit: int = self.AUDITION_VELOCITY if velocity is None else velocity
+        if not 0 <= chan <= 15:  # noqa: PLR2004
+            raise ValueError(
+                f"MIDI channel {chan} is outside 0-15 (the wire value, not "
+                f"the control-panel number)"
+            )
+        if not 1 <= hit <= 127:  # noqa: PLR2004
+            raise ValueError(f"velocity {hit} is outside 1-127")
+        try:
+            for note in phrase:
+                self._out.send_message(
+                    list(m.note_on(note, velocity=hit, channel=chan))
+                )
+                time.sleep(self.AUDITION_HOLD)
+                self._out.send_message(list(m.note_off(note, channel=chan)))
+                time.sleep(self.AUDITION_GAP)
+        finally:
+            for note in phrase:
+                self._out.send_message(list(m.note_off(note, channel=chan)))
+            self._out.send_message(list(m.all_notes_off(channel=chan)))
 
     # --- discovery ----------------------------------------------------------
 

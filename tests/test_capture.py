@@ -176,6 +176,26 @@ class _FakeDevice:
     def read_parameter(self, param: int) -> int | None:
         return None
 
+    def read_parameters(
+        self,
+        param_numbers: Any,
+        *,
+        cancel: Any = None,
+        sleep: Any = None,
+    ) -> list[int | None]:
+        """Answer each request from the fake's own state, honouring cancel.
+
+        Fills the rest with ``None`` once ``cancel`` is set, the same
+        contract the bridge uses; the capture tests never call this.
+        """
+        out: list[int | None] = []
+        for number in param_numbers:
+            if cancel is not None and cancel.is_set():
+                out.append(None)
+                continue
+            out.append(self.read_parameter(number))
+        return out
+
     def read_scratch_params(self) -> list[int | None]:
         return []
 

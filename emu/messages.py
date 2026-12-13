@@ -71,6 +71,7 @@ __all__ = [
     "Command",
     "Packet",
     "ProtocolError",
+    "all_notes_off",
     "checksum",
     "configuration_request",
     "decode_name",
@@ -83,6 +84,8 @@ __all__ = [
     "midimap_data",
     "midimap_list_request",
     "midimap_request",
+    "note_off",
+    "note_on",
     "parameter_data",
     "parameter_request",
     "parse",
@@ -694,3 +697,52 @@ def midimap_data(
             SYSEX_END,
         ]
     )
+
+
+# --- notes ------------------------------------------------------------------
+#
+# These are not System Exclusive, and nothing in the protocol needs them.
+# They are here because this module is the one place a frame emorphed puts
+# on the wire is built, and the audition phrase is note messages; a second
+# module would have to repeat the channel rule below. Every frame is three
+# bytes, and none of them touches the instrument's memory.
+
+
+def _note_bytes(status: int, note: int, value: int, channel: int) -> bytes:
+    """One three-byte channel-voice message, checked before it is built.
+
+    ``channel`` is the MIDI channel on the wire, 0-15 -- not the
+    control-panel number one higher (CLAUDE.md rule 4). Nothing here
+    converts between the two.
+    """
+    if not 0 <= channel <= 15:
+        raise ProtocolError(
+            f"MIDI channel {channel} is outside 0-15 (the wire value, not "
+            f"the control-panel number)"
+        )
+    if not 0 <= note <= 127:
+        raise ProtocolError(f"note {note} is outside 0-127")
+    if not 0 <= value <= 127:
+        raise ProtocolError(f"velocity {value} is outside 0-127")
+    return bytes([status | channel, note, value])
+
+
+def note_on(note: int, *, velocity: int = 96, channel: int = 0) -> bytes:
+    """One Note On: ``90+ch note velocity``.
+
+    A velocity of 0 is a Note Off in MIDI and would stop the note the
+    caller meant to start, so it is refused rather than sent.
+    """
+    if not 1 <= velocity <= 127:
+        raise ProtocolError(f"velocity {velocity} is outside 1-127")
+    return _note_bytes(0x90, note, velocity, channel)
+
+
+def note_off(note: int, *, channel: int = 0) -> bytes:
+    """One Note Off: ``80+ch note 00``."""
+    return _note_bytes(0x80, note, 0, channel)
+
+
+def all_notes_off(*, channel: int = 0) -> bytes:
+    """Controller 123 (All Notes Off): ``B0+ch 7B 00``."""
+    return _note_bytes(0xB0, 123, 0, channel)
