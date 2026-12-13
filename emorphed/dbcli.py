@@ -630,7 +630,11 @@ def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome
     notes = _capture_notes(args)
     label = ", ".join(sorted({slot.region.id for slot in selected}))
 
-    def progress(slot: banks.Slot, done: int, total: int) -> None:
+    def progress(
+        slot: banks.Slot, done: int, total: int, **_counts: int
+    ) -> None:
+        # The failure and unattempted counts are not part of the bar; the
+        # list at the end of the sweep names each one instead.
         print(
             render.progress(slot.kind, done, total),
             end="",

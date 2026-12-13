@@ -179,7 +179,7 @@ def capture(
     selected: Sequence[banks.Slot],
     *,
     cancel: threading.Event | None = None,
-    progress: Callable[[banks.Slot, int, int], None] | None = None,
+    progress: Callable[..., None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> CaptureOutcome:
     """Read every selected slot, returning records and bounded failures.
@@ -195,6 +195,13 @@ def capture(
     caught. ``attempted`` counts requests actually made and ``planned`` is
     the length of ``selected``; unattempted slots are named explicitly, so
     a partial sweep cannot look complete.
+
+    ``progress`` is called just before each request as
+    ``progress(slot, attempted, planned, *, failures, unattempted)``, the
+    two keyword counts being what is known at that moment. They are passed
+    rather than recomputed by the caller because only the sweep knows
+    them, and a progress display that showed a made-up zero would be worse
+    than one that showed nothing.
     """
     planned = len(selected)
     found: list[CapturedRecord] = []
@@ -216,7 +223,13 @@ def capture(
             sleep(PRESET_GAP)
         requested += 1
         if progress is not None:
-            progress(slot, requested, planned)
+            progress(
+                slot,
+                requested,
+                planned,
+                failures=len(failures),
+                unattempted=len(unattempted),
+            )
         outcome = _read_slot(device, slot)
         if outcome.record is not None:
             found.append(outcome.record)

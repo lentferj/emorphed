@@ -736,8 +736,10 @@ class EmorphedApp(App[None]):
                     self.device,
                     selection,
                     cancel=progress.cancel,
-                    progress=lambda slot, done, total: self.call_from_thread(
-                        progress.update_progress, done
+                    progress=lambda slot, done, total, **counts: (
+                        self.call_from_thread(
+                            progress.update_progress, done, **counts
+                        )
                     ),
                 )
         except _BRIDGE_ERRORS as exc:

@@ -443,7 +443,12 @@ class TestCaptureOutcomes:
         chosen = cap.selection(("P-RAM",), (0, 1, 2))
         seen: list[tuple[int, int, int]] = []
 
-        def progress(slot: banks.Slot, attempted: int, planned: int) -> None:
+        def progress(
+            slot: banks.Slot,
+            attempted: int,
+            planned: int,
+            **_counts: int,
+        ) -> None:
             seen.append((slot.index, attempted, planned))
 
         cap.capture(
@@ -453,6 +458,54 @@ class TestCaptureOutcomes:
             sleep=_no_sleep,
         )
         assert seen == [(0, 1, 3), (1, 2, 3), (2, 3, 3)]
+
+    def test_progress_carries_the_failures_known_at_that_moment(self) -> None:
+        """The counts are the sweep's, not a display's guess at zero."""
+        chosen = cap.selection(("P-RAM",), (0, 1, 2))
+        seen: list[tuple[int, int, int]] = []
+
+        def progress(
+            _slot: banks.Slot,
+            attempted: int,
+            _planned: int,
+            *,
+            failures: int,
+            unattempted: int,
+        ) -> None:
+            seen.append((attempted, failures, unattempted))
+
+        cap.capture(
+            _FakeDevice(fail={0: m.ProtocolError("damaged frame")}),
+            chosen,
+            progress=progress,
+            sleep=_no_sleep,
+        )
+        # The first report precedes the first read, so it knows of nothing;
+        # the second already knows the one failure and still no skips.
+        assert seen == [(1, 0, 0), (2, 1, 0), (3, 1, 0)]
+
+    def test_progress_counts_an_abandoned_region_as_unattempted(self) -> None:
+        chosen = cap.selection(("P-RAM",), (0, 1, 2))
+        seen: list[tuple[int, int]] = []
+
+        def progress(
+            _slot: banks.Slot,
+            _attempted: int,
+            _planned: int,
+            *,
+            failures: int,
+            unattempted: int,
+        ) -> None:
+            seen.append((failures, unattempted))
+
+        cap.capture(
+            _FakeDevice(fail={0: TimeoutError("silent")}),
+            chosen,
+            progress=progress,
+            sleep=_no_sleep,
+        )
+        # Nothing follows the timeout, because its region is abandoned.
+        assert seen == [(0, 0)]
 
     def test_a_malformed_reply_fails_one_slot_and_continues(self) -> None:
         chosen = cap.selection(("P-RAM",), (0, 1, 2))
