@@ -194,6 +194,13 @@ class DemoDevice:
         #: A parameter round trip never touches this, so a test can prove
         #: "no stored dump happened" by checking it stayed empty.
         self.midimap_reads: list[int] = []
+        #: Presets written through :meth:`send_preset`, in order:
+        #: (index, words). ``read_preset`` answers from these afterwards,
+        #: so a demo send can be read back like a real one.
+        self.preset_writes: list[tuple[int, list[int]]] = []
+        #: The words a written preset slot now holds, keyed by index; a
+        #: slot never written answers from the generator below.
+        self.preset_overrides: dict[int, list[int]] = {}
         #: The *scratch* midimap edits land in: a parameter write (command
         #: 0x03) edits this, so the live read (command 0x02,
         #: :meth:`read_parameter`) sees the new value. It starts as a
@@ -253,6 +260,9 @@ class DemoDevice:
         self._tick()
         for region in self._regions(banks.Kind.PRESET):
             if region.first <= index <= region.last:
+                override = self.preset_overrides.get(index)
+                if override is not None:
+                    return list(override)
                 number = index - region.first
                 words = m.encode_name(demo_name(region.id, number))
                 # Non-name invented values, so demo presets are not all one
@@ -268,6 +278,29 @@ class DemoDevice:
             f"no preset {index}: a request for a card region is ignored "
             f"outright when no card is fitted"
         )
+
+    def send_preset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None:
+        """Accept a Preset Data write into the in-memory demo slot.
+
+        The same region check the real bridge makes: only a writable
+        preset region can be replaced. Nothing here touches a port or a
+        file, so ``--demo`` stays port-free.
+        """
+        self._tick()
+        region = banks.region_for(banks.Kind.PRESET, index)
+        if not region.writable:
+            raise m.ProtocolError(
+                f"preset {index} is in {region.id}, which is not writable"
+            )
+        values = list(words)
+        if len(values) != m.PRESET_WORDS:
+            raise m.ProtocolError(
+                f"a preset body is {m.PRESET_WORDS} words; got {len(values)}"
+            )
+        self.preset_overrides[index] = [value & 0x3FFF for value in values]
+        self.preset_writes.append((index, list(self.preset_overrides[index])))
 
     def read_hyperpreset(
         self, index: int, *, timeout: float | None = None

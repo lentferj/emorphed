@@ -70,6 +70,10 @@ class Device(Protocol):
         self, index: int, *, timeout: float | None = None
     ) -> list[int]: ...
 
+    def send_preset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None: ...
+
     def write_parameter(
         self, param: int, value: int, *, timeout: float | None = None
     ) -> None: ...

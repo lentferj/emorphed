@@ -148,6 +148,12 @@ class _FakeDevice:
     ) -> list[int]:
         return self._call("read_preset", index, timeout=timeout)
 
+    def send_preset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None:
+        """Record a preset write; the capture tests never call this."""
+        self.calls.append(("send_preset", index))
+
     def read_hyperpreset(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:

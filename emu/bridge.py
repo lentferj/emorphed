@@ -516,6 +516,37 @@ class MorpheusBridge:
         frame = m.midimap_data(words, number=index, device=self.device_id)
         self._out.send_message(list(frame))
 
+    def send_preset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None:
+        """Send one Preset Data frame. **This replaces the stored preset.**
+
+        ``index`` is the kind-specific SysEx index the data commands use
+        (0-127 RAM, 128-255 ROM, 256-383 card). Only a region
+        :mod:`emu.banks` marks writable is accepted, so ROM is refused
+        here as well as by every caller; the card is marked not writable
+        and is refused for the same reason. Sending a preset erases what
+        is at that index, and a backup must have been taken first -- that
+        is the caller's job, and nothing here does it. There is no reply
+        to wait for, so ``timeout`` is accepted for symmetry with
+        :meth:`send_midimap` and is unused.
+        """
+        if not 0 <= index <= 0x3FFF:  # noqa: PLR2004
+            raise m.ProtocolError(
+                f"preset {index} does not fit in fourteen bits"
+            )
+        region = banks.region_for(banks.Kind.PRESET, index)
+        if not region.writable:
+            allowed = ", ".join(
+                r.id for r in banks.regions(banks.Kind.PRESET) if r.writable
+            )
+            raise m.ProtocolError(
+                f"preset {index} is in {region.id}, which is not writable: "
+                f"only {allowed} can be replaced"
+            )
+        frame = m.preset_data(words, number=index, device=self.device_id)
+        self._out.send_message(list(frame))
+
     def read_parameter(self, param: int) -> int | None:
         """Read one parameter's live value via a Parameter Request (0x02).
 
