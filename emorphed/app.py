@@ -67,6 +67,7 @@ from textual.worker import get_current_worker
 
 from emorphed import edit as edmod
 from emorphed.library_capture import CaptureProgressScreen
+from emorphed.library_send import SendProgressScreen
 from emorphed.midimapui import MidimapEditScreen
 from emorphed.scan import SCAN_OFFER, ScanOfferScreen, ScanScreen
 from emorphed.screens import (
@@ -85,7 +86,7 @@ from emorphed.syxdblib import (
 from emorphed.syxdbui import EmuLibraryScreen
 from emorphed.text import literal
 from emu import backup as bkmod
-from emu import banks
+from emu import banks, presetsend
 from emu import capture as capmod
 from emu import catalog as cat
 from emu import config as cfgmod
@@ -220,6 +221,19 @@ class MidimapChange:
     words: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class PresetChange:
+    """One preset write: the RAM slot and the words it held before.
+
+    A library send of several presets pushes one of these per agreed
+    write, so ``z`` reverses the newest send one slot at a time and ``Z``
+    reverses the rest.
+    """
+
+    index: int
+    words: tuple[int, ...]
+
+
 class _ChangesView(list[Any]):
     def __init__(self, log: UndoLog, changes: list[Any]) -> None:
         super().__init__(changes)
@@ -247,6 +261,8 @@ def _change_label(change: object) -> str:  # noqa: PLR0911
         return "channel preset"
     if isinstance(change, MidimapChange):
         return "midimap"
+    if isinstance(change, PresetChange):
+        return "preset"
     return "change"
 
 
@@ -376,6 +392,10 @@ class EmorphedApp(App[None]):
         self._favorites_explicit = favorites_explicit
         self._library_token: object | None = None
         self._capture_cancels: set[threading.Event] = set()
+        #: The same shape for a library send: one token for the run in
+        #: flight, one cancellation event per progress modal.
+        self._send_token: object | None = None
+        self._send_cancels: set[threading.Event] = set()
         #: The currently open midimap editor screen, if any.
         self._edit_screen: MidimapEditScreen | None = None
         #: Whether a midimap backup has succeeded this session.
@@ -528,6 +548,7 @@ class EmorphedApp(App[None]):
         reached in the normal case.
         """
         self._cancel_library_captures()
+        self._cancel_library_sends()
         self._wait_for_active_workers(5.0)
         self.close_library()
         device = getattr(self, "device", None)
@@ -600,6 +621,7 @@ class EmorphedApp(App[None]):
             store,
             favorites=favmod,
             write_gate=self._gate,
+            send_handler=self.request_library_send,
             capture_source=source,
             ui_state_settings=cfgmod.settings(),
             ui_state_path=self._config_path,
@@ -887,6 +909,171 @@ class EmorphedApp(App[None]):
 
     def _cancel_library_captures(self) -> None:
         for cancel in list(self._capture_cancels):
+            cancel.set()
+
+    # --- the library's send to the unit ------------------------------------
+
+    def request_library_send(self, bank: Any) -> None:
+        """Plan a library selection for the unit, then confirm and start.
+
+        Called by the shared library screen's ``i`` with a frozen bank.
+        Planning happens here, on the main thread, so an unwritable row, a
+        duplicate target or an overrun refuses before the confirmation is
+        even asked. Every refusal is raised as ``ValueError``: the screen
+        renders it as the send's result. Nothing is sent until the
+        confirmation returns yes.
+        """
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            raise ValueError(refusal)
+        if self._busy:
+            raise ValueError("busy")
+        targets = presetsend.plan(list(getattr(bank, "rows", ()) or ()))
+        text = (
+            f"Write {len(targets)} preset(s) to "
+            f"{banks.region('P-RAM').label}?\n"
+            "Every target is read and safety-copied first; each write is "
+            "read back, and an agreed one can be undone with z."
+        )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Write", danger=True),
+            lambda yes: self._send_confirmed(targets, yes),
+        )
+
+    def _send_confirmed(self, targets: Any, confirmed: bool | None) -> None:
+        if not confirmed:
+            self._say_on(
+                self._library_screen,
+                "send cancelled; nothing sent",
+                refused=True,
+            )
+            return
+        # The gate can be locked again between the prompt and the answer.
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self._say_on(self._library_screen, refusal, refused=True)
+            return
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self._say_on(self._library_screen, "busy", refused=True)
+            return
+        progress = SendProgressScreen(len(targets))
+        token = object()
+        self._send_token = token
+        self._send_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._send_cancels.discard(progress.cancel)
+            self._send_token = None
+            self._exchange.release()
+            raise
+        self.call_after_refresh(
+            self._start_library_send, targets, progress, token
+        )
+
+    def _start_library_send(
+        self, targets: Any, progress: SendProgressScreen, token: object
+    ) -> None:
+        if token is not self._send_token:
+            return
+        worker = self._library_send_worker(targets, progress, token)
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _library_send_worker(
+        self, targets: Any, progress: SendProgressScreen, token: object
+    ) -> None:
+        """**MIDI and the safety copies only.** The screen waits."""
+        outcome: presetsend.SendOutcome | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                outcome = presetsend.execute(
+                    self.device,
+                    targets,
+                    cancel=progress.cancel,
+                    progress=lambda index, done, total, **counts: (
+                        self.call_from_thread(
+                            progress.update_progress, done, **counts
+                        )
+                    ),
+                )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            try:
+                self._active_workers.discard(id(get_current_worker()))
+            except Exception:  # noqa: S110
+                pass
+        if failure is not None:
+            self.call_from_thread(
+                self._library_send_failed, progress, token, str(failure)
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_library_send, progress, outcome, token
+            )
+
+    def _retire_send(
+        self, progress: SendProgressScreen, token: object
+    ) -> bool:
+        """Whether this completion still owns the run; release it if so."""
+        if token is not self._send_token:
+            return False
+        self._send_token = None
+        self._send_cancels.discard(progress.cancel)
+        with contextlib.suppress(Exception):
+            if self.screen is progress:
+                self.pop_screen()
+        return True
+
+    def _library_send_failed(
+        self, progress: SendProgressScreen, token: object, message: str
+    ) -> None:
+        if not self._retire_send(progress, token):
+            return
+        self._say_on(
+            self._library_screen, f"send failed: {message}", refused=True
+        )
+
+    def _finish_library_send(
+        self,
+        progress: SendProgressScreen,
+        outcome: presetsend.SendOutcome,
+        token: object,
+    ) -> None:
+        if not self._retire_send(progress, token):
+            return
+        # One undo record per agreed write, on the main thread, so `z`
+        # reverses a send one slot at a time.
+        for index, words in outcome.previous:
+            self._push_change(PresetChange(index, words))
+        parts = [f"wrote {len(outcome.sent)} preset(s)"]
+        if outcome.failures:
+            parts.append(f"{len(outcome.failures)} failed")
+        if outcome.unattempted:
+            parts.append(f"{len(outcome.unattempted)} unattempted")
+        if outcome.cancelled:
+            parts.append("cancelled")
+        sentence = ", ".join(parts)
+        if outcome.sent:
+            sentence += f"; safety copies in {outcome.backup_dir}; z undoes"
+        self._say_on(
+            self._library_screen,
+            sentence,
+            refused=bool(
+                outcome.failures
+                or outcome.unattempted
+                or outcome.cancelled
+                or not outcome.sent
+            ),
+        )
+
+    def _cancel_library_sends(self) -> None:
+        for cancel in list(self._send_cancels):
             cancel.set()
 
     def action_midimap_edit(self) -> None:
@@ -1964,6 +2151,61 @@ class EmorphedApp(App[None]):
     def action_undo_all(self) -> None:
         self._undo_master_edits(None)
 
+    def _restore_preset(self, index: int, words: tuple[int, ...]) -> bool:
+        """Put one preset back (one send), with a read-back.
+
+        A best-effort safety copy of the current slot is taken first, then
+        the frame is sent and the slot re-read; ``z`` is the confirmation,
+        so this is not logged again. Returns ``False`` without sending when
+        the gate is locked, when busy, or when the exchange cannot be
+        acquired.
+        """
+        refusal = self._editor.gate.refuse()
+        if refusal is not None:
+            self.notify_status(refusal, refused=True)
+            return False
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self.notify_status("busy", refused=True)
+            return False
+        ok = False
+        sentence = ""
+        try:
+            with self._busy_gate:
+                with contextlib.suppress(Exception):
+                    current = list(self.device.read_preset(index))
+                    bkmod.save_preset(
+                        current,
+                        device_id=self.device.device_id,
+                        slot=index,
+                        directory=self._backup_dir(),
+                        source="emorphed (preset undo)",
+                    )
+                self.device.send_preset(index, list(words))
+                stored = list(self.device.read_preset(index))
+        except _BRIDGE_ERRORS as exc:
+            sentence = f"restore preset {index:03d}: {exc}"
+        else:
+            agreed = sum(
+                1
+                for sent_word, got in zip(words, stored, strict=False)
+                if sent_word == got
+            )
+            if len(stored) == len(words) and agreed == len(words):
+                ok = True
+                sentence = (
+                    f"restored preset {index:03d} (read back {agreed}/"
+                    f"{len(words)} words agree)"
+                )
+            else:
+                sentence = (
+                    f"restore preset {index:03d}: read-back disagreed "
+                    f"({agreed}/{len(words)} words agree)"
+                )
+        finally:
+            self._exchange.release()
+        self.notify_status(sentence, refused=not ok)
+        return ok
+
     def _restore_midimap(self, index: int, words: tuple[int, ...]) -> bool:  # noqa: C901
         """Restore a whole map to ``index`` (one store).
 
@@ -2114,6 +2356,7 @@ class EmorphedApp(App[None]):
                     NameChange,
                     ChannelPresetChange,
                     MidimapChange,
+                    PresetChange,
                 ),
             )
             for c in newest
@@ -2137,6 +2380,7 @@ class EmorphedApp(App[None]):
         names = 0
         channel_presets = 0
         midimaps = 0
+        presets = 0
         not_applied: list[Any] = []
         for record in taken:
             change = record.payload
@@ -2176,6 +2420,11 @@ class EmorphedApp(App[None]):
                     midimaps += 1
                 else:
                     not_applied.append(record)
+            elif isinstance(change, PresetChange):
+                if self._restore_preset(change.index, change.words):
+                    presets += 1
+                else:
+                    not_applied.append(record)
         # Push back what was not applied, oldest-first.
         for record in reversed(not_applied):
             self._undo_log.push(record)
@@ -2203,6 +2452,8 @@ class EmorphedApp(App[None]):
             )
         if midimaps:
             parts.append(f"{midimaps} midimap{'s' if midimaps != 1 else ''}")
+        if presets:
+            parts.append(f"{presets} preset{'s' if presets != 1 else ''}")
         if parts:
             msg = "undid " + ", ".join(parts)
             if not_applied:
@@ -3355,6 +3606,7 @@ class EmorphedApp(App[None]):
         # Ask a library sweep to stop before the wait: one checked read is
         # bounded by the bridge timeout, which fits inside the deadline.
         self._cancel_library_captures()
+        self._cancel_library_sends()
         # Give in-flight workers a chance to finish before the app exits;
         # main() force-closes the device if any are still running after
         # the timeout.
@@ -3411,7 +3663,7 @@ Keys
   V         rating filter
   z Z       undo / undo all
   k         kind view
-  L         sysex library: import, capture, annotate
+  L         sysex library: import, capture, send, annotate
   S         scan names
   i         what the unit says it is
   q         quit

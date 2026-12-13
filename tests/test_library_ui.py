@@ -9,20 +9,21 @@ import asyncio
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import library_fixtures as fx
 import pytest
 from textual.pilot import Pilot
 from textual.widgets import DataTable, Static
 
-from emorphed.app import EmorphedApp
+from emorphed.app import EmorphedApp, PresetChange
 from emorphed.demo import DemoDevice
 from emorphed.syxdbui import EmuLibraryScreen
 from emu import banks
 from emu import config as cfgmod
 from emu import favorites as favmod
 from emu import syxdb as libdb
+from vinsynlib.ui.confirm import ConfirmScreen
 from vinsynlib.ui.modals import ChoiceScreen
 
 
@@ -116,12 +117,12 @@ class TestOwnership:
 
 
 class TestCapabilityRefusals:
-    async def test_hardware_keys_refuse_and_change_nothing(self) -> None:
+    async def test_the_preview_keys_refuse_and_change_nothing(self) -> None:
         app = _app()
         async with app.run_test() as pilot:
             screen = await _open_library(app, pilot)
             status = screen.query_one("#library-status", Static)
-            for key in ("i", "l", "a", "p"):
+            for key in ("l", "a", "p"):
                 await pilot.press(key)
                 await pilot.pause()
                 text = str(status.render())
@@ -130,6 +131,89 @@ class TestCapabilityRefusals:
             # No view/auto state was persisted, and no device call happened.
             assert not screen._auto_preview
             assert not screen._auto_play
+
+    async def test_send_on_an_empty_selection_says_so(self) -> None:
+        app = _app()
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            await pilot.press("i")
+            await pilot.pause()
+            text = str(screen.query_one("#library-status", Static).render())
+            assert "no records to send" in text, text
+            assert app.screen is screen
+
+
+def _insert(store: Any, *, slot: int, name: str) -> None:
+    store.insert_record(
+        fx.body_for(banks.Kind.PRESET, name, seed=slot),
+        kind=banks.Kind.PRESET,
+        source_kind="syx",
+        source_slot=slot,
+        source_label="P-RAM",
+    )
+
+
+class TestSend:
+    async def test_a_locked_gate_refuses_and_writes_nothing(self) -> None:
+        store = libdb.store(":memory:")
+        try:
+            _insert(store, slot=0, name="Alpha")
+            app = _app(library_store=store)
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                await pilot.press("i")
+                await pilot.pause()
+                text = str(
+                    screen.query_one("#library-status", Static).render()
+                )
+                assert "locked" in text, text
+                assert app.screen is screen
+                assert cast(Any, app.device).preset_writes == []
+        finally:
+            store.close()
+
+    async def test_an_armed_send_writes_and_undo_restores(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The safety copies must land in the test's directory, never in the
+        # user's real backup tree.
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        store = libdb.store(":memory:")
+        try:
+            _insert(store, slot=0, name="Alpha")
+            _insert(store, slot=1, name="Beta")
+            app = _app(library_store=store)
+            async with app.run_test() as pilot:
+                await _open_library(app, pilot)
+                app._gate.armed = True
+                before = {
+                    index: app.device.read_preset(index) for index in (0, 1)
+                }
+                await pilot.press("i")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ConfirmScreen)
+                )
+                await pilot.press("y")
+                device = cast(Any, app.device)
+                await _until(
+                    pilot,
+                    lambda: len(device.preset_writes) == 2,  # noqa: PLR2004
+                )
+                await _until(pilot, lambda: not app._active_workers)
+                writes = {index for index, _words in device.preset_writes}
+                assert writes == {0, 1}
+                preset_changes = sum(
+                    1
+                    for change in app._changes
+                    if isinstance(change, PresetChange)
+                )
+                assert preset_changes == 2  # noqa: PLR2004
+                app.action_undo_all()
+                await pilot.pause()
+                assert device.read_preset(0) == before[0]
+                assert device.read_preset(1) == before[1]
+        finally:
+            store.close()
 
 
 class TestImport:

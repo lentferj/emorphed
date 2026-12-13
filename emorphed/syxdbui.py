@@ -17,14 +17,18 @@
 
 Browsing, search, annotations, duplicate policy, the keep/revert ledger,
 dedupe, erase and close are the shared screen's. This subclass adds only the
-project's two entry points -- a file picker that hands rows back through the
-public ``stage_import`` seam, and a capture action that asks the application
-to run the device sweep in a worker -- plus honest refusals for hardware
-features this library does not offer.
+project's entry points -- a file picker that hands rows back through the
+public ``stage_import`` seam, a capture action that asks the application to
+run the device sweep in a worker, and a send whose write flow the
+application owns (``send_handler``, wired in :mod:`emorphed.app`) -- plus
+honest refusals for the preview and audition hardware features this build
+does not have.
 
 The capture source is a :class:`~emorphed.syxdblib.StagedCaptureSource`: by
 the time the shared ``action_capture`` runs, the MIDI work has already
 happened in the app's worker and this screen only walks the frozen result.
+The send is the same split: the shared screen freezes the visible rows into
+a bank, and the app plans, backs up, writes and reads back.
 """
 
 from __future__ import annotations
@@ -91,13 +95,10 @@ class EmuLibraryScreen(LibraryScreen):
 
     def _unavailable(self, what: str) -> None:
         self.say(
-            f"{what} is not offered here: this library never writes to, "
-            f"previews on, or restores hardware",
+            f"{what} is not offered here: this build previews and auditions "
+            f"nothing, and sending a record is the only write it has",
             refused=True,
         )
-
-    def action_send(self) -> None:
-        self._unavailable("sending a record to the unit")
 
     def action_preview(self) -> None:
         self._unavailable("previewing a record")
