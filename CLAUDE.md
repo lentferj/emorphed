@@ -94,9 +94,11 @@ This is the fact that shapes everything:
 
 ## Hardware rules
 
-- **emorphed writes midimap parameters, and nothing else.** Preset Data is
-  never sent; a preset is only read, selected or backed up. The midimap
-  parameter write path is the sole exception, and it is gated (below).
+- **emorphed writes midimap parameters and RAM presets, and nothing else.**
+  Preset Data is sent only by the library send (`i` / `db-send`), only to
+  `P-RAM`, and only behind the fence below. Hyperpreset Data is never sent;
+  `P-ROM` and `P-CARD` are marked not writable and are refused before
+  anything is read. Presets are otherwise read, selected or backed up.
 - **The hardware suite stays read-only.** Its vocabulary is information
   requests, name requests, data reads, and the Bank Select / Program Change
   pair from `select_messages`. `select` is the only sound-maker and the
@@ -115,9 +117,10 @@ each rule below is a rule, not a suggestion:
 
 - **The gate is locked by default.** `w` arms it; `--allow-write` arms only
   the *start* state, not every write. Every write is behind the gate --
-  parameter, name, channel preset, the whole-map store (`s`), the reset
-  (`DEL`), and their undos -- and a locked gate **refuses before anything is
-  sent**, the refusal said in the interface and painted red (the status
+  parameter, name, channel preset, the preset send, the whole-map store
+  (`s`), the reset (`DEL`), and their undos -- and a locked gate **refuses
+  before anything is sent**, the refusal said in the interface and painted
+  red (the status
   `refused` class). A locked gate refuses rather than sends, and the refusal
   is said in the interface, not swallowed.
 - **Back up before the first write.** The first write reads the whole
@@ -177,8 +180,42 @@ each rule below is a rule, not a suggestion:
   open/closed. Each channel's selected preset appears by name, and `+`/`-` steps
   through presets rolling across bank boundaries.
 
-Preset writes remain **not offered** -- a preset is read, selected or backed
-up, never written -- and there is still no `restore` command.
+Preset writes are **fenced too**, and only through the library send
+(`i` in the library, `morphcli db-send`). `select` is still the only
+sound-maker; the send writes stored presets and nothing plays.
+
+## Preset sends are fenced (library send)
+
+**Preset Data replaces a stored preset**, so it gets the same rules the
+midimap store does, and the same evidence standard: the unit's own
+read-back is the only proof accepted.
+
+- **RAM only.** `emu/banks.py` marks `P-RAM` writable and `P-ROM`/`P-CARD`
+  not writable; `bridge.send_preset` refuses any other region before a
+  byte is sent, and the planner refuses a selection that contains one.
+  Whether the unit would accept a card write is unmeasured (TODO item 10).
+- **Plan the whole selection first.** A non-preset row, an unwritable row,
+  two rows aimed at one slot, or an overrun past slot 127 refuses the
+  selection before any read or write. Nothing is half-sent.
+- **Read and safety-copy every target before the first write.** The words
+  each slot holds are read and saved into
+  `backups/safety/pre-library-send-*`; a failed read or a failed copy
+  refuses the send with nothing written.
+- **Every write is read back.** Only an agreeing read-back is reported as
+  sent and logged as a `PresetChange` for `z`/`Z`; a disagreement is a
+  failure and is not logged. A bare timeout stops the sweep and names the
+  unattempted slots.
+- **The gate is locked by default**, as for every write; `db-send` also
+  refuses a live run without `--yes`.
+- **The proof is one slot, 2026-12-13.** RAM 0 (then the factory default)
+  was replaced with a preset body from the user's own file, read back
+  equal; the safety copy was then restored and read back equal, leaving
+  RAM 0 the factory default again.
+- **Nothing is written in `--demo`.** The demo device accepts the write in
+  memory so the flow is testable; it opens no port.
+
+There is still no whole-bank restore and no preset *export* command. The
+send writes the rows the library holds, one body at a time.
 
 ## E-mu's content is not ours to redistribute
 

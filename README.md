@@ -236,16 +236,17 @@ tags, notes, search, device info. Morpheus-specific:
   files through a keyboard picker, `c` silently reads the region that was
   selected when the library opened, `D` reports or cleans duplicate groups,
   and `E` erases a row. Ratings, tags, notes and favourites there are a
-  copy made at capture time, not a link to the slot store. There is no
-  send, preview or restore: `i`, `l`, `a` and `p` refuse. See
-  [`docs/LIBRARY.md`](docs/LIBRARY.md).
+  copy made at capture time, not a link to the slot store. `i` sends the
+  visible preset rows back to the unit's RAM presets, behind the write gate,
+  a safety copy and a read-back (see below); preview and audition -- `l`,
+  `a`, `p` -- refuse. See [`docs/LIBRARY.md`](docs/LIBRARY.md).
 - **Undo.** `z` reverses the last favourites/rating/tags/notes change, `Z` all
   of them, restoring previous values. The undo log is the favourites store's
   log, not a separate buffer. A whole-map write -- a store (`s`) or a reset
   (`del`) -- is one `MidimapChange` record: one `z` restores the location's
   previous 360 words, and the restore is itself a store (backed up and read
-  back). A second `z` does nothing. (The store itself is still unverified on
-  hardware.)
+  back). A second `z` does nothing. (The store was read back on hardware
+  2026-12-13; persistence across a power cycle is still the open step.)
 - **Editing a midimap.** `m` opens the current midimap's own parameters in a
   modal. The map's 360 words are grouped into its sections -- **Name**,
   **Channel 1** … **Channel 16**, and **Global / Effects** -- the `#`
@@ -264,9 +265,9 @@ tags, notes, search, device info. Morpheus-specific:
   Writes are **gated**: the gate is locked by default, `w` arms it (and
   `--allow-write` arms only the *start* state), and a locked gate refuses
   rather than sends (painted red). **Every** write is behind it -- parameter,
-  name, channel preset, and the whole-map store (`s`) and reset (`del`) and
-  their undos -- and the refusal comes **before** anything is confirmed or
-  sent. The **first** write backs the whole midimap up first -- a failed
+  name, channel preset, the preset send, and the whole-map store (`s`) and
+  reset (`del`) and their undos -- and the refusal comes **before** anything
+  is confirmed or sent. The **first** write backs the whole midimap up first -- a failed
   backup is announced and **that write is refused**: parameter write and
   STORE alike go ahead only after a successful backup this session. Every
   parameter
@@ -371,11 +372,13 @@ morphcli db-list [--kind KIND] [--order id|name|rating|added] [--db PATH]
 morphcli db-fav ID | db-rate ID 0-5 | db-tag ID TAGS | db-note ID TEXT [--db PATH]
 morphcli db-dedupe [--kind KIND] [--report | --discard] [--db PATH]
 morphcli db-capture --region REGION [--region REGION ...] [--slot N ...] [--db PATH] [policy]
+morphcli db-send [--kind KIND] [--source-label REGION] [--db PATH] [selection] [--dry-run | --yes]
 ```
 
 Global options go before the subcommand: `morphcli --demo ...`. `ports`,
 `regions`, `list`, `fav`, `tags`, `backup list` construct no bridge and open
-no port, and so does every `db-*` command except `db-capture`.
+no port, and so does every `db-*` command except `db-capture` and a live
+`db-send` (`db-send --dry-run` opens nothing).
 
 `--db PATH` for the library goes **after** the `db-*` subcommand (it is the
 shared family flag); the TUI's `--db` is an application option. The default
@@ -389,11 +392,11 @@ touch the user's library. Details and the supported file formats are in
 `morphcli backup save REGION` reads a whole RAM region (128 preset requests,
 paced by `PRESET_GAP`) into a backup envelope, behind `--yes` because it
 reads from the unit. `morphcli backup list` shows them newest-first; corrupt
-files are listed with `error`. There is deliberately **no `restore`
-command**: presets are never written, and the one write path -- midimap
-*parameters* -- keeps its own backup and read-back instead (TODO item 6).
-`load` exists in `emu/backup.py` for a restore that has not been built;
-today only capture is offered.
+files are listed with `error`. There is deliberately **no `backup restore`
+command**: the way presets go back is the library send (`db-send` / `i`),
+which writes one body per row to RAM behind a gate, a safety copy and a
+read-back. `load` exists in `emu/backup.py`, so a whole-bank restore from an
+envelope is possible future work; today the library send is the path.
 
 ## The bench, real hardware
 
@@ -416,10 +419,13 @@ was settled separately, by the human-attended
 
 ## Honest limits
 
-- **Presets are never written.** Nothing sends Preset Data to the unit;
-  `select` is the only emitter and plays a preset, and `restore` is not
-  offered. Midimap *parameters* can be written, but only behind the gate,
-  after a backup and with a read-back (TODO item 6).
+- **Presets are written only by the library send.** `db-send` / `i` sends
+  preset bodies to **RAM** presets, one row at a time, behind the gate, a
+  per-slot safety copy and a read-back; a disagreement is a failure and is
+  not logged for undo. `P-ROM` and `P-CARD` are not targets, `select` is
+  still the only sound-maker, and there is no whole-bank restore or export.
+  Midimap *parameters* can also be written, only behind the gate, after a
+  backup and with a read-back (TODO item 6).
 - **A parameter write is not a save.** It changes the unit's *scratch*
   midimap -- what it is using right now -- and not a stored location. Only the
   store writes a stored map, and nothing here calls a parameter write saved.

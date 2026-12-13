@@ -79,6 +79,39 @@ From the manual's timing advice and MIDI's 31 250 baud, a 128-preset reply is
 at least 566 × 128 / 3125 ≈ 23 s of bytes before gaps; a sweep is slow by
 arithmetic, not by a measurement made here.
 
+## Sending to the unit
+
+`db-send`, and `i` in the library, write preset bodies from the library back
+to the unit's **RAM presets**. This is the one preset write the build offers,
+and it is fenced the way the midimap store is:
+
+- **The plan is whole-selection.** Every row must be a preset body; a row
+  whose provenance is ROM or the card is refused, two rows aimed at one slot
+  are refused, and an overrun past the last RAM slot is refused -- all before
+  anything is read.
+- **Targets are the rows' own slots.** A row with provenance `P-RAM` slot N
+  goes to preset N (an `.sqs` label such as `FORM 1 / P-RAM` is read the
+  same way). A row with no usable slot gets the next free RAM slot in
+  selection order; nothing is guessed past slot 127.
+- **Every target is read and safety-copied before the first write**, into
+  `backups/safety/pre-library-send-<random>/`; a failed read or a failed
+  copy refuses the send with nothing written.
+- **Every write is read back.** Only a read-back that agrees with what was
+  sent is reported as written and leaves an undo record (`z`/`Z` in the app).
+  A disagreement is a failure and is not logged; a bare timeout stops the
+  sweep and names the unattempted slots.
+- `--dry-run` prints the plan and opens nothing; `--yes` confirms a live
+  send. In the app the write gate must be armed (`w`).
+- **Only `P-RAM` is a target.** `P-ROM` is fixed in the instrument and
+  `P-CARD` is marked not writable by `emu/banks.py`; whether a real unit
+  accepts a card preset write is unmeasured (TODO item 10).
+- **Observed on hardware 2026-12-13:** one body was sent to RAM 0, read back
+  equal, the safety copy restored, and the restored words read back equal,
+  leaving RAM 0 the factory default it started as.
+
+The send writes the rows the library holds, one body at a time; there is no
+whole-bank restore and no preset export.
+
 ## Files that can be imported
 
 - raw native SysEx streams, including concatenated dumps and repeated
@@ -104,6 +137,7 @@ morphcli db-tag ID TAGS [--db PATH]
 morphcli db-note ID TEXT [--db PATH]
 morphcli db-dedupe [--kind KIND] [--report | --discard] [--db PATH]
 morphcli db-capture --region REGION [--region REGION ...] [--slot N ...] [--db PATH] [policy]
+morphcli db-send [--kind KIND] [--source-label REGION] [--db PATH] [selection] [--dry-run | --yes]
 ```
 
 Policies are the family's: nothing means ask per duplicate (the CLI
@@ -122,7 +156,8 @@ annotations into the survivor and deletes the row. It is not the main
 browser's undo log, and it never changes the surviving record bytes.
 
 Offline `db-*` commands never create a bridge or enumerate MIDI ports, even
-if `--scan` is on the command line. `db-capture` is the one that connects.
+if `--scan` is on the command line. `db-capture` and a live `db-send` are the
+ones that connect; `db-send --dry-run` prints the plan and opens nothing.
 
 Exit status: `0` completed, `1` an operational/partial failure, `2` a usage
 mistake refused before MIDI or a library write.
@@ -132,14 +167,16 @@ mistake refused before MIDI or a library write.
 `L` opens the library on the region selected in the left pane. `I` imports
 through a keyboard file picker, `c` captures, `D` reports/cleans duplicates,
 `E` erases a row. Search, ratings, tags, notes and favourites are the shared
-screen's. `i` (send), `l` (preview), `a` (auto-preview) and `p` (auto-play)
-are refused plainly: this library has no sender and no previewer, and arming
-a toggle that does nothing would be a lie.
+screen's. `i` sends the visible rows to the unit's RAM presets behind the
+gate, a confirmation, a safety copy and a read-back (above); `l` (preview),
+`a` (auto-preview) and `p` (auto-play) are refused plainly: this build has no
+previewer or audition path, and arming a toggle that does nothing would be a
+lie.
 
 The capture modal owns the keyboard while it is open: `esc`/`q` ask to stop
 after the request in flight, and no key reaches the preset browser
-underneath. Every database operation runs on the main thread; the worker
-talks only to the device.
+underneath. The send modal does the same for its writes. Every database
+operation runs on the main thread; the worker talks only to the device.
 
 ## Backing up the library
 
@@ -150,6 +187,7 @@ instrument and not an export of original input files.
 
 ## What is deliberately not here
 
-Hardware send/restore, audition/preview, `.mid` decoding, Proteus conversion,
-MidiQuest-native body decoding, bank building, dependency relocation and
-export. Original input files are untouched; keep them.
+Audition/preview, `.mid` decoding, Proteus conversion, MidiQuest-native body
+decoding, bank building, dependency relocation and preset export. Original
+input files are untouched; keep them. A whole-bank restore is not offered:
+the send writes one body per row, and only to RAM.
