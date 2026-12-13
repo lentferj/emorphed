@@ -363,6 +363,9 @@ class TestExecute:
         assert outcome.cancelled
         assert device.writes == []
         assert outcome.unattempted == (3, 4)
+        # The copies that were written are named, not left orphaned.
+        assert outcome.backup_dir
+        assert backup.list_backups(outcome.backup_dir)
 
     def test_cancel_before_the_first_write_sends_nothing(
         self, tmp_path: Any

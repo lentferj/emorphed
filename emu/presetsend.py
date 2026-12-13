@@ -357,17 +357,23 @@ def _prepare(
     targets: Sequence[SendTarget],
     directory: str | None,
     cancel: threading.Event | None,
-) -> tuple[list[tuple[int, tuple[int, ...]]], str] | None:
-    """Read and safety-copy every target; ``None`` means cancelled."""
+) -> tuple[list[tuple[int, tuple[int, ...]]] | None, str, bool]:
+    """Read and safety-copy every target: ``(previous, directory, cancelled)``.
+
+    ``cancelled`` is ``True`` when the user stopped it. ``directory`` is
+    the one actually used, so a cancel during the copies still names the
+    safety copies that were written; it is empty only when nothing was
+    created.
+    """
     if cancel is not None and cancel.is_set():
-        return None
+        return None, "", True
     previous = _read_previous(device, targets, cancel=cancel)
     if previous is None:
-        return None
+        return None, "", True
     directory = directory or new_safety_dir()
     if not _write_safety_copies(device, previous, directory, cancel=cancel):
-        return None
-    return previous, directory
+        return None, directory, True
+    return previous, directory, False
 
 
 def _write_one(
@@ -431,10 +437,11 @@ def execute(  # noqa: C901, PLR0913 -- one branch per phase and refusal
     targets = tuple(targets)
     if not targets:
         raise PresetSendError("choose at least one preset; nothing to send")
-    prepared = _prepare(device, targets, directory, cancel)
-    if prepared is None:
-        return _cancelled_outcome(targets, directory)
-    previous, directory = prepared
+    previous, directory, cancelled = _prepare(
+        device, targets, directory, cancel
+    )
+    if cancelled or previous is None:
+        return _cancelled_outcome(targets, directory or None)
     previous_by_index = dict(previous)
 
     sent: list[int] = []
