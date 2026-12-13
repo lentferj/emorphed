@@ -196,30 +196,164 @@ class TestStandardMidiFiles:
         self, tmp_path: Path
     ) -> None:
         frame = fx.frame_for(banks.Kind.PRESET, 0, name="Hidden")
-        # A real SMF event: F0, a VLQ length, then the payload without the
-        # leading F0 and without the F7 that only the event carries.
-        payload = frame[1:-1]
-        event = b"\xf0" + _vlq(len(payload)) + payload
-        track = b"\x00" + event + b"\x00\xff\x2f\x00"
-        smf = (
-            b"MThd"
-            + (6).to_bytes(4, "big")
-            + bytes([0, 0, 0, 1, 0, 96])
-            + b"MTrk"
-            + len(track).to_bytes(4, "big")
-            + track
-        )
-        path = _write(tmp_path, "smf-hidden.syx", smf)
-        with pytest.raises(ValueError, match="Standard MIDI Files"):
-            read_import(path)
+        path = _write(tmp_path, "smf-hidden.syx", _smf(_sysex_event(frame)))
+        source = read_import(path)
+        # Content wins over the name: it is walked as a MIDI file.
+        assert source.format == "mid"
+        assert [entry.body for entry in source.records] == [frame[8:-2]]
 
-    def test_a_renamed_midi_file_is_refused_by_its_suffix(
+    def test_a_renamed_raw_dump_is_refused_by_its_suffix(
         self, tmp_path: Path
     ) -> None:
         raw = fx.frame_for(banks.Kind.PRESET, 3, name="Renamed")
         path = _write(tmp_path, "renamed.mid", raw)
-        with pytest.raises(ValueError, match="Standard MIDI Files"):
+        with pytest.raises(ValueError, match="does not begin with MThd"):
             read_import(path)
+
+
+def _sysex_event(frame: bytes, *, delta: int = 0) -> bytes:
+    """One SMF SysEx event carrying a whole frame.
+
+    The frame is ``F0 ... F7``; the event's payload drops the leading
+    ``F0`` (that is the event type) and keeps the ``F7`` that ends it.
+    """
+    payload = frame[1:]
+    return _vlq(delta) + b"\xf0" + _vlq(len(payload)) + payload
+
+
+def _smf(*events: bytes, tracks: int = 1) -> bytes:
+    """A Standard MIDI File around the given track events."""
+    track = b"".join(events) + b"\x00\xff\x2f\x00"
+    return (
+        b"MThd"
+        + (6).to_bytes(4, "big")
+        + bytes([0, 0, 0, tracks, 0, 96])
+        + b"MTrk"
+        + len(track).to_bytes(4, "big")
+        + track
+    )
+
+
+class TestMidiFiles:
+    def test_a_sysex_event_becomes_a_record(self, tmp_path: Path) -> None:
+        frame = fx.frame_for(banks.Kind.PRESET, 7, name="InSong")
+        source = read_import(
+            _write(tmp_path, "song.mid", _smf(_sysex_event(frame)))
+        )
+        assert source.format == "mid"
+        assert [entry.slot.number for entry in source.records] == [7]
+        assert [entry.body for entry in source.records] == [frame[8:-2]]
+        assert not source.issues
+
+    def test_a_message_split_across_two_events_is_one_record(
+        self, tmp_path: Path
+    ) -> None:
+        frame = fx.frame_for(banks.Kind.PRESET, 9, name="Split")
+        payload = frame[1:-1]  # the body, without its F0 or its F7
+        half = len(payload) // 2
+        rest = payload[half:] + b"\xf7"  # the continuation ends the message
+        track = (
+            b"\x00\xf0"
+            + _vlq(half)
+            + payload[:half]
+            + b"\x60\xf7"
+            + _vlq(len(rest))
+            + rest
+        )
+        source = read_import(_write(tmp_path, "split.mid", _smf(track)))
+        assert [entry.body for entry in source.records] == [frame[8:-2]]
+        assert not source.issues
+
+    def test_a_message_inside_an_escape_event_is_read(
+        self, tmp_path: Path
+    ) -> None:
+        frame = fx.frame_for(banks.Kind.PRESET, 11, name="Escaped")
+        event = b"\x00\xf7" + _vlq(len(frame)) + frame
+        source = read_import(_write(tmp_path, "escape.mid", _smf(event)))
+        assert [entry.body for entry in source.records] == [frame[8:-2]]
+
+    def test_notes_and_meta_events_between_the_dumps_are_stepped_over(
+        self, tmp_path: Path
+    ) -> None:
+        first = fx.frame_for(banks.Kind.PRESET, 1, name="One")
+        second = fx.frame_for(banks.Kind.PRESET, 2, name="Two")
+        # Note on (running status for the second note), a meta tempo, and
+        # then the two dumps with running-status channel events between.
+        events = (
+            b"\x00\x90\x3c\x40"
+            + b"\x10\x3e\x40"
+            + b"\x00"
+            + b"\xff\x51\x03"
+            + b"\x07\xa1\x20"
+            + _sysex_event(first, delta=0)
+            + b"\x00\x80\x3c\x40"
+            + _sysex_event(second, delta=0)
+        )
+        source = read_import(_write(tmp_path, "notes.mid", _smf(events)))
+        assert [entry.slot.number for entry in source.records] == [1, 2]
+        assert not source.issues
+
+    def test_an_unterminated_sysex_is_reported_and_dropped(
+        self, tmp_path: Path
+    ) -> None:
+        frame = fx.frame_for(banks.Kind.PRESET, 5, name="Open")
+        payload = frame[1:-1]  # no F7: the event never closes the message
+        track = b"\x00\xf0" + _vlq(len(payload)) + payload
+        source = read_import(
+            _write(
+                tmp_path,
+                "open.mid",
+                _smf(track.replace(b"\x00\xff\x2f\x00", b"")),
+            )
+        )
+        assert not source.records
+        assert any(
+            "never terminated" in issue.detail for issue in source.issues
+        )
+
+    def test_a_file_with_no_sysex_says_so(self, tmp_path: Path) -> None:
+        source = read_import(
+            _write(tmp_path, "notes-only.mid", _smf(b"\x00\x90\x3c\x40"))
+        )
+        assert not source.records
+        assert any(issue.category == "empty" for issue in source.issues)
+
+    def test_a_truncated_track_keeps_what_came_before_it(
+        self, tmp_path: Path
+    ) -> None:
+        frame = fx.frame_for(banks.Kind.PRESET, 4, name="Cut")
+        good = _sysex_event(frame)
+        data = _smf(good)
+        # The last event declares more bytes than the track holds.
+        data = data[:-3] + b"\x00\xf0\x7f" + b"\x00\x00\x00"
+        source = read_import(_write(tmp_path, "cut.mid", data))
+        assert [entry.slot.number for entry in source.records] == [4]
+        assert any(issue.category == "smf" for issue in source.issues)
+
+    def test_a_broken_header_is_refused(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, "broken.mid", b"MThd\x00\x00\x00\x02\x00")
+        with pytest.raises(ValueError, match="header chunk"):
+            read_import(path)
+
+    def test_two_tracks_are_read_in_file_order(self, tmp_path: Path) -> None:
+        first = fx.frame_for(banks.Kind.PRESET, 20, name="TrackOne")
+        second = fx.frame_for(banks.Kind.PRESET, 21, name="TrackTwo")
+        one = _sysex_event(first) + b"\x00\xff\x2f\x00"
+        two = _sysex_event(second) + b"\x00\xff\x2f\x00"
+        data = (
+            b"MThd"
+            + (6).to_bytes(4, "big")
+            + bytes([0, 1, 0, 2, 0, 96])
+            + b"MTrk"
+            + len(one).to_bytes(4, "big")
+            + one
+            + b"MTrk"
+            + len(two).to_bytes(4, "big")
+            + two
+        )
+        source = read_import(_write(tmp_path, "two-tracks.mid", data))
+        assert [entry.slot.number for entry in source.records] == [20, 21]
+        assert not source.issues
 
 
 class TestUnknownContainers:

@@ -47,7 +47,7 @@ from emorphed.text import literal
 __all__ = ["FilePickerScreen"]
 
 #: Suffixes worth showing first, in the order the library understands them.
-PRIORITY_SUFFIXES = (".syx", ".sysex", ".sqs")
+PRIORITY_SUFFIXES = (".syx", ".sysex", ".sqs", ".mid", ".midi")
 
 #: The row that goes one directory up, written as a name no real entry has.
 PARENT_ROW = ".."

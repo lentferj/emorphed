@@ -25,10 +25,11 @@ decide what to do about them.
 
 Nothing here rewrites the input. A raw stream is cut at its own frame
 boundaries; an ``.sqs`` container is handed to the shared reader and its
-payloads are walked once. A Standard MIDI File is refused rather than
-scanned, because an ``F0`` event carries a variable-length size and may
-continue across ``F7`` events -- raw ``F0``...``F7`` scanning is not SMF
-support and pretending otherwise would manufacture records.
+payloads are walked once. A Standard MIDI File is walked by
+:mod:`emu.smf`, event by event, because an ``F0`` event carries a
+variable-length size and may continue across ``F7`` events -- its SysEx is
+then handed to the same splitter a raw stream gets, so one record reader
+serves all three formats.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import cast
 
-from emu import banks, records
+from emu import banks, records, smf
 from vinsynlib import sysex
 
 __all__ = [
@@ -105,10 +106,12 @@ class _Tally:
     other_messages: int = 0
 
 
-def _midi_file_error(path: str) -> ValueError:
+def _not_a_midi_file(path: str, data: bytes) -> ValueError:
+    """A ``.mid`` name over bytes that are not a Standard MIDI File."""
+    found = "an empty file" if not data else f"{data[:8]!r}"
     return ValueError(
-        f"{path}: Standard MIDI Files are not supported; this reader needs "
-        f"raw SysEx (F0 ... F7), so export raw SysEx and import that instead"
+        f"{path}: named like a Standard MIDI File but does not begin with "
+        f"MThd; it starts with {found}"
     )
 
 
@@ -285,23 +288,61 @@ def _read_sqs(path: str, data: bytes) -> ImportSource:
     )
 
 
+def _read_midi(path: str, data: bytes) -> ImportSource:
+    """A Standard MIDI File: its SysEx, walked event by event.
+
+    The file's own accounting (a truncated track, an unterminated SysEx, an
+    alien chunk) becomes an issue on the same list a raw stream uses, so a
+    partly damaged file still yields the records it did carry.
+    """
+    try:
+        parsed = smf.read_sysex(data)
+    except smf.SmfError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    tally = _Tally()
+    for problem in parsed.issues:
+        tally.issues.append(
+            ImportIssue(location="SMF", category="smf", detail=problem)
+        )
+    _process_span(
+        tally, b"".join(parsed.chunks), segment_ordinal=None, label=""
+    )
+    if not parsed.chunks:
+        tally.issues.append(
+            ImportIssue(
+                location="SMF",
+                category="empty",
+                detail="the file carried no SysEx events; its notes were "
+                "stepped over and nothing was read",
+            )
+        )
+    return ImportSource(
+        path=path,
+        format="mid",
+        records=tuple(tally.records),
+        issues=tuple(tally.issues),
+        foreign_frames=tally.foreign_frames,
+        other_messages=tally.other_messages,
+    )
+
+
 def read_import(path: str) -> ImportSource:
     """Read one file into ordered records and diagnostics.
 
     The file is read once. Content decides the format first: a Standard
-    MIDI File is refused even under a ``.syx`` name, a MidiQuest container
-    is handed to the shared ``.sqs`` reader, and anything else must begin
-    with the ``F0`` of a raw SysEx stream. A malformed or unknown source
-    raises :class:`ValueError` (the shared ``.sqs`` refusals included); a
-    partly damaged source returns the records it could prove plus an issue
-    for each refusal.
+    MIDI File is walked as one even under a ``.syx`` name, a MidiQuest
+    container is handed to the shared ``.sqs`` reader, and anything else
+    must begin with the ``F0`` of a raw SysEx stream. A malformed or
+    unknown source raises :class:`ValueError` (the shared ``.sqs`` refusals
+    included); a partly damaged source returns the records it could prove
+    plus an issue for each refusal.
     """
     with open(path, "rb") as handle:
         data = handle.read()
     if data.startswith(_MTHD):
-        raise _midi_file_error(path)
+        return _read_midi(path, data)
     if path.lower().endswith(_MIDI_SUFFIXES):
-        raise _midi_file_error(path)
+        raise _not_a_midi_file(path, data)
     if sysex.is_sqs(data):
         return _read_sqs(path, data)
     if not data.startswith(_SYSEX_START):
