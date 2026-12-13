@@ -817,6 +817,99 @@ would be: back up one card preset, send its own body back to the same
 index, read it back, compare with the frame sent. Until that is run, the
 marker stays `False` and the refusal stays in place.
 
+## 11. Auto-preview in the library conflicts with cursor silence — revisit
+
+**Status:** open — deferred by decision (2026-12-13); not a bug.
+
+The shared library screen's `a` (auto-preview) loads the highlighted record
+whenever the cursor rests on a row for half a second. That is MIDI sent on
+cursor movement, which the cursor-silence contract (`tests/test_conformance`,
+CLAUDE.md "Cursor movement never sends MIDI") forbids. The first preview
+iteration therefore offers `l` (explicit preview) only, and `a` stays
+refused with that reason in the status line.
+
+To revisit: decide whether an explicitly armed auto-preview may be a
+documented exception to cursor silence (gate armed, toggle on, the
+exception named in CLAUDE.md and carved out of the conformance test), or
+whether `a` stays refused for good. Either way the decision is recorded in
+`docs/RESOLUTION_NOTES.md`.
+
+## 13. The file send and the .mid reader are synthetic
+
+**Status:** open — `db-file-send` reuses the send that was proved on one
+slot (TODO item 10's proof), but the `.mid` path and a multi-slot file send
+have not been run against a unit (2026-12-13).
+
+`morphcli db-file-send FILE` reads one file (`.syx`, `.sqs`, `.mid`),
+keeps its preset records, plans each target, and writes through
+`emu.presetsend.execute` -- the same gated, safety-copied, read-back path
+`db-send` and `i` use. What is unmeasured:
+
+- **C1 — a multi-slot file send on hardware.** The one hardware proof wrote
+  a single body to RAM 0. Whether a 128-preset sweep completes, and what
+  the pacing needs to be, is unobserved; `PRESET_GAP` is still a guess.
+- **C2 — does a real `.mid` from a sequencer land on the intended slots?**
+  The reader reports each record's own slot. A file whose dumps were
+  captured from RAM numbers them the same way; one captured from ROM or the
+  card refuses without `--slot`, and `--slot N` is the deliberate override.
+  Whether real-world files match that assumption is unmeasured.
+- **C3 — the onset-only files.** A file that carries SysEx split across
+  events, or inside `F7` escapes, is handled synthetically
+  (`tests/test_importer.py`); no real such file has been tried.
+
+The SMF walker itself is transcribed from the MIDI 1.0 file format, not
+from an E-mu page, and nothing about it is hardware-specific.
+
+## 12. The preview is synthetic until the bench runs
+
+**Status:** open — transcribed from the manual and exercised only
+synthetically; the bench is unrun (2026-12-13).
+
+`l` (preview) loads a preset into the unit's live edit buffer (parameters
+8192-8469, manual p.250; base 8192 per p.229; Parameter Data/Request frames
+p.234), reads every word back, and reports verified or mismatch. `p`
+(auto-play) auditions a verified load. Nothing is stored. This is not a
+hardware result: the tool that would make it one, `tools/bench_preview.py`,
+is human-run, refuses without `--yes`, and **no agent runs it**.
+
+Open, needing a human with a unit (bench questions B1-B5 and B7-B9):
+
+- **B1 — is the loaded preset audible without the Preset menu?** The manual
+  warns that SysEx edits may not be heard outside it when Compare Mode is
+  On; whether a load is heard at all in the ordinary performance state is
+  unobserved.
+- **B2 — what does Compare Mode do to a load?** Master parameter 326
+  (p.250) is read and warned about, but the actual audition behaviour under
+  Compare On and Off is unmeasured.
+- **B3 — do edit-buffer reads include unsaved edits?** The preview assumes a
+  Parameter Request returns the value a write just set, not a stored dump.
+  This is the midimap scratch-read question (item 6) for the preset buffer.
+- **B4 — does parameter order matter?** The 278 words are written in record
+  order. Whether one parameter's write resets or clamps another is
+  unmeasured; a read-back disagreement would show it, but an
+  order-dependent side effect might not.
+- **B5 — what is the pacing?** The load paces writes by a guess. The bench
+  times the load and the restore; the minimum gap the unit tolerates is
+  unmeasured.
+- **B7 — the hyperpreset current-object question.** Hyperpreset preview is
+  not in v1. The deferred work must first answer which object the parameter
+  range 8704-8940 edits and whether it is the currently selected
+  hyperpreset.
+- **B8 — is CC 123 honoured?** The audition sends Controller 123 (All Notes
+  Off) in a `finally` in addition to the explicit note-offs. Whether this
+  unit acts on it is unobserved; the explicit note-offs are the fallback.
+- **B9 — is the 0.15 s hold audible?** The phrase's hold is transcribed from
+  the sibling projects, not measured on this unit. The bench's `--play`
+  answers whether the notes are heard and whether the hold is long enough.
+
+Midimap preview (the 2048-2407 scratch map) is also not in v1: a midimap is
+not an audible object, and loading one reroutes channels. Both deferred
+kinds need their own bench before they are offered.
+
+`a` (auto-preview) remains refused for cursor silence; item 11 is the
+revisit. The design and the page citations are in
+`docs/RESOLUTION_NOTES.md` §28.
+
 ---
 
 ## Adopted in this wave (T1–T11)

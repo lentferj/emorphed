@@ -876,3 +876,152 @@ execution; five CLI tests (dry run writes and creates nothing, missing
 refuses the selection, the source filter narrows it); two UI tests (locked
 gate writes nothing; an armed send writes and `Z` restores). The suite is
 702 passed, 10 skipped.
+
+## 28. The library preview: edit-buffer load, read-back, audition (2026-12-13)
+
+**Source: the manual's parameter ranges and the family's preview pattern.**
+The Morpheus manual gives three version-1 parameter blocks on p.250 --
+2048-2407 (Midimap), 8192-8469 (Preset) and 8704-8940 (Hyper) -- and Preset
+Data's base is 8192 (p.229). Parameter Data and Parameter Request frames are
+the two layouts on p.234; Parameter Data carries no acknowledgement, so the
+unit's own read-back is the only evidence a word took. `emu/params.py` holds
+those counts, derived from the inclusive endpoints and checked against
+`records.WORD_COUNT`: preset 278, hyperpreset 237, midimap 360.
+
+The phrase and the note-off discipline are corroboration, not protocol
+authority. `../tg500ed/tg500ed/screens/library_send.py` and
+`../rxved/xv/bridge.py` use the same four-note arpeggio, velocity 96, 0.15 s
+hold and 0.02 s gap; `../ensqsqed/sq/bridge.py` adds the explicit per-note
+note-off and Controller 123 (All Notes Off) in a `finally`. The pattern was
+transcribed and adapted; it was not copied as a protocol source and proves
+nothing about this instrument.
+
+**The design.** `l` reads the row under the cursor, validates the whole body
+before any device exchange (`preview.plan`), and loads its 278 words into the
+live preset edit buffer with Parameter Data. It then reads every attempted
+word back with Parameter Requests and reports **verified** only when all
+agree, **mismatch** with the differing offsets otherwise, and **refused** or
+**failed** with the reason. The buffer is the live one a front-panel edit
+lands in, not a stored slot, and nothing is stored. The cost is stated
+plainly: 278 writes, which get no reply, plus 278 reads, each a round trip; the
+pacing constant between writes is a guess pending the bench. The reads start
+with one parameter and then go in batches of eight, stopping at the first
+batch with a silent word, so a unit that is off costs one timeout rather than
+278.
+
+**Snapshot and restore on close.** Before the first preview of a session the
+adapter reads the whole edit buffer (`preview.snapshot`) and writes those
+words into `backups/safety/pre-library-preview-*` through
+`backup.save_preset`. A failed snapshot or safety copy refuses the preview
+with "nothing was written". The session keeps the pre-library words, not the
+last preview's words, so repeated previews restore what was there before the
+library opened. The restore runs when the library closes and is itself
+written and read back. It is a write, so it is behind the gate: a locked gate
+refuses it, and the status says the buffer was not restored. A busy exchange or
+a failed read-back defers it as well. In every case the session keeps the
+original words, reopening the library reuses them, and the next close retries.
+Quitting restores too (`action_quit`, after the cancelled workers have been
+waited for): the same gated, read-back write, run in the restore worker and
+awaited, so it also covers a quit with the library still open and a load that a
+quit cancelled partway. The restore worker returns its problems instead of
+writing the status bar there, because the library screen may be on top. A
+locked gate, a busy exchange or a failed read-back is printed to stderr by
+`main` once the terminal is handed back, with the safety directory, since the
+interface that would have said it is gone.
+
+**The gate.** `w` must be armed. The application checks it in
+`request_library_preview` and the adapter checks it again in
+`EmuLibraryPreviewer.preview`; a locked gate refuses before a byte is sent.
+
+**Presets only.** `preview._numbers` accepts only `banks.Kind.PRESET`;
+hyperpreset (8704-8940) and midimap (the 2048-2407 scratch map) are refused
+with a sentence. The midimap is a special case, not an omission: it is not an
+audible object and loading it reroutes channels, so it is deferred with the
+hyperpreset. Neither is in this version.
+
+**Compare Mode.** Master parameter 326 (p.250, range 0-1) is read once per
+session. When it reads as On, a verified verdict carries the warning that
+SysEx edits may not be heard outside the Preset menu. The read is advisory: a
+refused read is treated as "off" and changes no evidence.
+
+**Auto-preview deferred.** `a` would load the highlighted row when the cursor
+rests, which sends MIDI on cursor movement, against the cursor-silence
+contract. It stays refused with that sentence. TODO item 11 is the revisit;
+if it is ever allowed it will be a named exception with its own carve-out,
+not a quiet toggle.
+
+**The two-file ledger.** The bench questions are TODO item 12; this entry is
+how the design was derived. Item 11 records the auto-preview decision. When
+the bench runs, its observations go into those items and a new resolution
+entry, not into the code as assertions.
+
+**Evidence status: synthetic only, bench required.** The preview is
+transcribed from the manual and exercised by synthetic tests: the parameter
+arithmetic, the plan's whole-body refusal, the snapshot's refusal of a
+partial read, the read-back mismatch path, the gate, the restore-on-close,
+and the audition's note-off/CC 123 `finally`. A passing suite here proves
+internal consistency, not the unit. `tools/bench_preview.py` is the
+human-attended step -- it refuses without `--yes`, snapshots, loads one
+record, reads it back, optionally auditions, restores, and prints timings --
+and **no agent runs it**. Until it does, the preview is synthetic and is
+described that way everywhere.
+
+## 29. Standard MIDI files, and `db-file-send` (2026-12-13)
+
+**Source: the MIDI 1.0 file format, and `tg500ed send` for the shape.**
+
+`.mid` files are now a library source. The reason they used to be refused is
+still true -- a SysEx event carries a variable-length size after `F0`, may be
+continued by a later `F7` event, and may sit inside an `F7` escape event --
+so raw `F0` ... `F7` scanning would manufacture records. `emu/smf.py`
+therefore walks the file: header chunk, then each `MTrk`, stepping over
+delta times, meta events, channel messages (with running status) and system
+common bytes, and assembling SysEx from `F0`/`F7` events. What it returns is
+the same complete messages a raw stream would have carried, which
+`emu.importer` then hands to the one splitter and one record decoder the
+other formats use. A truncated track keeps the frames found before the
+damage and gets an issue; an unterminated SysEx is dropped with an issue
+naming it; a file with no SysEx says so.
+
+Content decides the format, as before: `MThd` at the start means an SMF even
+under a `.syx` name, and a `.mid` suffix over bytes that do not start with
+`MThd` is refused with that sentence. The picker lists `.mid`/`.midi` among
+its priority suffixes.
+
+`morphcli db-file-send FILE` is the second half of `db-import` and this
+project's spelling of `tg500ed send`: read the file, keep its preset
+records (reporting how many non-preset records were skipped), plan the whole
+selection, print it, and -- behind `--yes` -- write through
+`emu.presetsend.execute`, exactly as `db-send` and `i` do: read every
+target, safety-copy it, write, read back, report only agreement. A record
+whose provenance is ROM or the card is refused; `--slot N` places the file's
+presets from slot N and is the documented way to copy a ROM-sourced dump
+onto RAM. `--dry-run` prints the plan and opens nothing.
+
+**The run's report is a modal, not a line.** The shared library screen's
+walk already collects every decision (`run.skipped`, `run.asked`) but closed
+with one sentence, so "skipped 12" was the whole of what a user could see.
+Two additive seams in vinsynlib change that: `Skip` now carries `row` (the
+incoming record the decision dropped, when the walk has it — `apply_policy`
+alone does not), and `LibraryScreen.report_import_run(run, verb=, inserted=,
+stopped=, tail=)` is a no-op hook called once per finished run. emorphed
+overrides the hook to push a `ReportScreen` listing the counts and each
+skipped program with its reason. Every finished run reports, including one
+that skipped nothing: the first cut suppressed the modal on a clean run, and
+that read as "no report at all" to a user whose imports simply had no
+duplicates — a report that appears only sometimes cannot be relied on. The
+alternative — re-walking the rows in emorphed to rebuild the
+ledger — would have duplicated the policy engine and the insert chain, which
+is exactly what the shared screen exists to prevent.
+
+**Released 2026-12-13, in vinsynlib 0.6.1.** Both seams are in the published
+sdist and wheel (`Skip.row`, `LibraryScreen.report_import_run`), emorphed's
+pin is `vinsynlib>=0.6.1`, and the report tests were run with 0.6.1 installed
+into a scratch directory ahead of the checkout on `sys.path`, so the modal is
+verified against the release rather than against the working copy it was
+written in.
+
+**Evidence status: synthetic.** 128 records were read from one real `.mid`
+during development, and the importer and CLI tests build their files byte by
+byte; no unit was driven. The file send reuses the path proved on one slot on
+2026-12-13, but a multi-slot sweep is TODO item 13.
