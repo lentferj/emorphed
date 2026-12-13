@@ -64,6 +64,7 @@ __all__ = [
     "MORPHEUS_ID",
     "NAME_CHARS",
     "PRESET_DATA_BYTES",
+    "PRESET_WORDS",
     "PROTEUS_ID",
     "SYSEX_END",
     "SYSEX_START",
@@ -87,6 +88,7 @@ __all__ = [
     "parse",
     "parse_name_list",
     "preset_bank_request",
+    "preset_data",
     "preset_list_request",
     "preset_request",
     "select_midimap_frames",
@@ -128,6 +130,10 @@ BANK_REQUEST_BASE = 0x0400
 PRESET_DATA_BYTES = 566
 HYPERPRESET_DATA_BYTES = 484
 MIDIMAP_DATA_BYTES = 730
+
+#: A preset body in fourteen-bit words: the whole frame less the header
+#: and the checksum/fence pair, which are not body (566 - 10 = 556 bytes).
+PRESET_WORDS = (PRESET_DATA_BYTES - 10) // 2
 
 
 #: Master-parameter numbers, from the Operation Manual's parameter table
@@ -611,6 +617,46 @@ def select_midimap_frames(number: int, *, device: int = 0) -> list[bytes]:
         parameter_data(MIDI_MODE, MIDI_MODE_MULTI, device=device),
         parameter_data(CURRENT_MIDIMAP, number, device=device),
     ]
+
+
+def preset_data(
+    words: Sequence[int],
+    *,
+    number: int,
+    device: int = 0,
+    product: int = MORPHEUS_ID,
+) -> bytes:
+    """One ``Preset Data`` frame, ``F0 18 0C dd 01 01 nn 0n ... cs F7``.
+
+    ``words`` is the 278-word (556-byte) body. Sending it writes the preset
+    at ``number``, erasing what is there; the caller must have taken a
+    backup first, and must not aim it at the ROM region. This mirrors
+    :func:`midimap_data`; the command and the body width are the only
+    differences.
+    """
+    if len(words) != PRESET_WORDS:
+        raise ProtocolError(
+            f"a preset body is {PRESET_WORDS} words; got {len(words)}"
+        )
+    if not 0 <= number <= 0x3FFF:
+        raise ProtocolError(f"{number} does not fit in fourteen bits")
+    if not 0 <= device <= 15:
+        raise ProtocolError(f"device ID {device} is outside 0-15")
+    body = to_words(words)
+    head = [0x01, number & 0x7F, (number >> 7) & 0x7F]
+    return bytes(
+        [
+            SYSEX_START,
+            EMU_ID,
+            product,
+            device,
+            Command.PRESET_DATA,
+            *head,
+            *body,
+            checksum(body),
+            SYSEX_END,
+        ]
+    )
 
 
 def midimap_data(
