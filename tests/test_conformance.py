@@ -21,7 +21,16 @@ in the library: what drifted was never a bug anyone chose, it was a copy
 that nobody had a second copy to compare against.
 """
 
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock
+
+import library_fixtures as fx
+
 from emorphed.app import KEY_HINTS, EmorphedApp, build_parser
+from emorphed.syxdbui import EmuLibraryScreen
+from emu import banks, syxdb
+from emu.bridge import MorpheusBridge
 from emu.terms import TERMS
 from vinsynlib import conformance
 
@@ -84,6 +93,40 @@ def test_the_legend_matches_the_family() -> None:
         "the legend is missing 'F favourites view'",
         "the legend shows 'v favourites view', which is not in the family's",
     }, "\n".join(problems)
+
+
+async def test_library_cursor_is_silent_with_auto_play(tmp_path: Path) -> None:
+    output = Mock()
+    device = MorpheusBridge(Mock(get_message=lambda: None), output)
+    with closing(syxdb.store(":memory:")) as store:
+        for slot, name in enumerate(("Alpha", "Beta")):
+            store.insert_record(
+                fx.body_for(banks.Kind.PRESET, name, seed=slot),
+                kind=banks.Kind.PRESET,
+                source_kind="syx",
+                source_slot=slot,
+                source_label="P-RAM",
+            )
+        app = EmorphedApp(
+            device,
+            demo=True,
+            library_store=store,
+            config_path=str(tmp_path / "config.toml"),
+        )
+        async with app.run_test() as pilot:
+            app._gate.armed = True
+            await pilot.press("L", "p")
+            screen = app.screen
+            assert isinstance(screen, EmuLibraryScreen)
+            assert screen.play_after_load()
+            first = screen.preview_source()
+            assert first is not None
+            await pilot.press("down")
+            assert screen.preview_source() != first
+            await pilot.press("up")
+            await pilot.pause()
+            assert screen.preview_source() == first
+            output.send_message.assert_not_called()
 
 
 def test_the_vocabulary_is_declared() -> None:

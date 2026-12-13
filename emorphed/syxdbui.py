@@ -19,10 +19,8 @@ Browsing, search, annotations, duplicate policy, the keep/revert ledger,
 dedupe, erase and close are the shared screen's. This subclass adds only the
 project's entry points -- a file picker that hands rows back through the
 public ``stage_import`` seam, a capture action that asks the application to
-run the device sweep in a worker, and a send whose write flow the
-application owns (``send_handler``, wired in :mod:`emorphed.app`) -- plus
-honest refusals for the preview and audition hardware features this build
-does not have.
+run the device sweep in a worker, and app-owned send and preview workers.
+Auto-preview stays off so moving the cursor never sends MIDI.
 
 The capture source is a :class:`~emorphed.syxdblib.StagedCaptureSource`: by
 the time the shared ``action_capture`` runs, the MIDI work has already
@@ -38,13 +36,51 @@ import os
 from typing import Any
 
 from emorphed.picker import FilePickerScreen
+from emorphed.screens import KeyHints, ReportScreen
 from emorphed.text import escape
 from emu import importer
 from emu import syxdb as libdb
 from vinsynlib.ui.confirm import ConfirmScreen
+from vinsynlib.ui.library import KEY_HINTS as _SHARED_HINTS
 from vinsynlib.ui.library import LibraryScreen, SourceRow
 
-__all__ = ["EmuLibraryScreen"]
+__all__ = ["LIBRARY_HINTS", "EmuLibraryScreen"]
+
+#: The library's own key legend. It is the shared screen's list -- the
+#: bindings are the shared screen's -- less ``a auto-preview``, which this
+#: build refuses with a sentence. Advertising a key that only says "no"
+#: would be worse than leaving it out (the same rule the application's
+#: legend follows), and the refusal still names itself when pressed.
+LIBRARY_HINTS: tuple[str, ...] = tuple(
+    block for block in _SHARED_HINTS if block != "a auto-preview"
+)
+
+
+def _skip_sentence(decision: Any) -> str:
+    """One skipped row: where it was going, what it was called, why it went.
+
+    ``decision.row`` is the incoming record when the walk had it; a
+    decision made without one (a bare :func:`apply_policy` call) falls back
+    to naming the stored row that matched, which is the only thing known
+    then. Names are escaped: a library name is user data and the report is
+    markup.
+    """
+    reason = str(getattr(decision, "reason", "") or "skipped")
+    row = getattr(decision, "row", None)
+    if row is None:
+        existing = getattr(
+            getattr(getattr(decision, "match", None), "row", None), "name", ""
+        )
+        return reason + (
+            f" (duplicate of {escape(existing)})" if existing else ""
+        )
+    kind = str(getattr(row, "kind", "") or "")
+    slot = getattr(row, "slot", None)
+    where = kind if slot is None else f"{kind} {slot}"
+    name = str(getattr(row, "name", "") or "")
+    return (
+        f"{where} {escape(name)!r}: {reason}" if name else f"{where}: {reason}"
+    )
 
 
 def _label(record: importer.ImportedRecord, fmt: str) -> str:
@@ -91,23 +127,100 @@ class EmuLibraryScreen(LibraryScreen):
         self._picker_open = False
         self._import_request: object | None = None
 
-    # --- honest refusals ----------------------------------------------------
+        # Never inherit a persisted cursor-triggered load.
+        self._auto_preview = False
 
-    def _unavailable(self, what: str) -> None:
+    def on_mount(self) -> None:
+        super().on_mount()
+        # The legend rides inside the dialog, under the status line: the
+        # screen fills the terminal, so a sibling of the dialog would be
+        # laid out below it and never seen. The table's ``1fr`` gives up
+        # the rows instead.
+        self.query_one("#library-dialog").mount(
+            KeyHints(LIBRARY_HINTS, id="library-hints")
+        )
+
+    # --- preview ------------------------------------------------------------
+
+    def action_preview(self) -> None:
+        request = getattr(self.app, "request_library_preview", None)
+        if request is None:
+            self.say(
+                "preview needs the emorphed application, not a bare screen",
+                refused=True,
+            )
+            return
+        request(self)
+
+    def preview_source(self) -> tuple[bytes, str] | None:
+        record = self._cursor_record()
+        if record is None:
+            return None
+        return bytes(record.record), str(record.kind)
+
+    def preview_refusal(self) -> str | None:
+        # EditGate.refuse takes no action label, unlike the shared helper.
+        if self._write_gate is None:
+            return "no write gate: the application did not pass one"
+        refusal: str | None = self._write_gate.refuse()
+        return refusal
+
+    def play_after_load(self) -> bool:
+        return bool(self._auto_play)
+
+    def show_preview_result(self, result: Any) -> None:
+        self._say_preview_result(result)
+
+    def action_toggle_auto_preview(self) -> None:
         self.say(
-            f"{what} is not offered here: this build previews and auditions "
-            f"nothing, and sending a record is the only write it has",
+            "auto-preview would send MIDI on cursor movement; "
+            "press l to preview",
             refused=True,
         )
 
-    def action_preview(self) -> None:
-        self._unavailable("previewing a record")
+    action_toggle_autopreview = action_toggle_auto_preview
 
-    def action_toggle_auto_preview(self) -> None:
-        self._unavailable("auto-preview")
+    # --- the run's report ---------------------------------------------------
 
-    def action_toggle_auto_play(self) -> None:
-        self._unavailable("auto-play")
+    def report_import_run(
+        self,
+        run: Any,
+        *,
+        verb: str,
+        inserted: int,
+        stopped: bool,
+        tail: str,
+    ) -> None:
+        """The run's counts and its skipped rows, in a modal (not a line).
+
+        Every finished import or capture reports here, including one that
+        skipped nothing: the report is the run's own account, and a report
+        that appears only sometimes is one the user cannot rely on. A
+        status line can hold "skipped 12" and nothing else; the library
+        screen has the height for the list, so a run that skipped or asked
+        about anything says *which* programs and why, under the same
+        counts.
+        """
+        skipped = list(getattr(run, "skipped", ()))
+        asked = list(getattr(run, "asked", ()))
+        if self.app.screen is not self:
+            # The library closed while the run was finishing; the counts
+            # are already on the status line of a screen nobody is on.
+            return
+        lines = [f"{verb} {inserted} row(s), skipped {len(skipped)}{tail}"]
+        if asked:
+            lines.append(f"asked about {len(asked)} duplicate(s)")
+        if skipped:
+            lines.append("")
+            lines.append("skipped:")
+            lines.extend(
+                f"  {_skip_sentence(decision)}" for decision in skipped
+            )
+        if stopped:
+            lines.append("")
+            lines.append("the run was stopped before its last row")
+        title = "Capture report" if verb == "captured" else "Import report"
+        self.app.push_screen(ReportScreen(title, "\n".join(lines)))
 
     # --- file import --------------------------------------------------------
 

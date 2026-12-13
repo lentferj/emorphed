@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -18,7 +19,9 @@ from textual.widgets import DataTable, Static
 
 from emorphed.app import EmorphedApp, PresetChange
 from emorphed.demo import DemoDevice
-from emorphed.syxdbui import EmuLibraryScreen
+from emorphed.library_preview import PreviewSession
+from emorphed.screens import KeyHints, ReportScreen
+from emorphed.syxdbui import LIBRARY_HINTS, EmuLibraryScreen
 from emu import banks
 from emu import config as cfgmod
 from emu import favorites as favmod
@@ -117,20 +120,23 @@ class TestOwnership:
 
 
 class TestCapabilityRefusals:
-    async def test_the_preview_keys_refuse_and_change_nothing(self) -> None:
+    async def test_only_auto_preview_is_unavailable(self) -> None:
         app = _app()
         async with app.run_test() as pilot:
             screen = await _open_library(app, pilot)
             status = screen.query_one("#library-status", Static)
-            for key in ("l", "a", "p"):
+            refusal = (
+                "auto-preview would send MIDI on cursor movement; "
+                "press l to preview"
+            )
+            for key in ("a", "l", "p"):
                 await pilot.press(key)
                 await pilot.pause()
                 text = str(status.render())
-                assert "not offered" in text, (key, text)
+                assert (refusal in text) == (key == "a"), (key, text)
+                assert "not offered" not in text, (key, text)
                 assert app.screen is screen
-            # No view/auto state was persisted, and no device call happened.
             assert not screen._auto_preview
-            assert not screen._auto_play
 
     async def test_send_on_an_empty_selection_says_so(self) -> None:
         app = _app()
@@ -151,6 +157,266 @@ def _insert(store: Any, *, slot: int, name: str) -> None:
         source_slot=slot,
         source_label="P-RAM",
     )
+
+
+class TestLegend:
+    async def test_the_library_shows_its_keys(self) -> None:
+        app = _app()
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            hints = screen.query_one("#library-hints", KeyHints)
+            text = str(hints.render())
+            assert text
+            for key in (
+                "l preview",
+                "p auto-play",
+                "i send",
+                "I import",
+                "c capture",
+                "E erase",
+            ):
+                assert key in text, (key, text)
+            # `a` is refused in this build, so the legend must not offer it.
+            assert "auto-preview" not in text
+            assert "auto-preview" not in " ".join(LIBRARY_HINTS)
+
+
+class TestPreview:
+    @pytest.fixture
+    def preview_app(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[EmorphedApp]:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        store = libdb.store(":memory:")
+        try:
+            _insert(store, slot=0, name="Alphabet")
+            store.insert_record(
+                fx.body_for(banks.Kind.HYPERPRESET, "Invented"),
+                kind=banks.Kind.HYPERPRESET,
+                source_kind="syx",
+                source_slot=0,
+                source_label="H-RAM",
+            )
+            yield _app(
+                library_store=store, config_path=str(tmp_path / "config.toml")
+            )
+        finally:
+            store.close()
+
+    async def _load(
+        self, app: EmorphedApp, pilot: Pilot[None], screen: EmuLibraryScreen
+    ) -> None:
+        status = screen.query_one("#library-status", Static)
+        await pilot.press("l")
+        await _until(
+            pilot, lambda: "loaded and verified" in str(status.render())
+        )
+        await _until(pilot, lambda: not app._active_workers)
+
+    async def test_locked_gate_refuses_preview(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            await pilot.press("l")
+            await _until(pilot, lambda: not app._active_workers)
+            status = screen.query_one("#library-status", Static)
+            assert "locked" in str(status.render())
+            assert cast(DemoDevice, app.device).parameter_writes == []
+
+    async def test_preview_changes_the_edit_buffer(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            before = app.device.read_parameter(8192 + 5)
+            await self._load(app, pilot, screen)
+            assert app.device.read_parameter(8192 + 5) == ord("b") != before
+
+    async def test_only_auto_play_auditions_the_preview(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            device = cast(DemoDevice, app.device)
+            await self._load(app, pilot, screen)
+            assert device.audition_log == []
+            await pilot.press("p")
+            await self._load(app, pilot, screen)
+            assert device.audition_log == [(device.channel, (60, 64, 67, 72))]
+
+    async def test_hyperpreset_preview_is_refused(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await pilot.press("down", "l")
+            await _until(pilot, lambda: not app._active_workers)
+            status = screen.query_one("#library-status", Static)
+            assert "presets in this version" in str(status.render())
+            assert cast(DemoDevice, app.device).parameter_writes == []
+
+    async def test_auto_preview_refusal_explains_cursor_silence(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await pilot.press("a")
+            status = screen.query_one("#library-status", Static)
+            assert "cursor" in str(status.render())
+            assert not screen._auto_preview
+
+    async def test_close_restores_the_original_edit_buffer(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            before = app.device.read_parameter(8192 + 3)
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await self._load(app, pilot, screen)
+            assert app.device.read_parameter(8192 + 3) != before
+            await pilot.press("q")
+            await _until(pilot, lambda: app.screen is not screen)
+            await _until(pilot, lambda: not app._active_workers)
+            assert app.device.read_parameter(8192 + 3) == before
+            assert "restored" in str(app.query_one("#status", Static).render())
+
+    async def test_quit_with_the_library_open_restores_the_buffer(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            before = app.device.read_parameter(8192 + 3)
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await self._load(app, pilot, screen)
+            assert app.device.read_parameter(8192 + 3) != before
+            # The library is still the top screen: quit must not need the
+            # application's status bar, and must restore before it exits.
+            assert app.screen is screen
+            await app.action_quit()
+            assert app.device.read_parameter(8192 + 3) == before
+            assert app._library_preview_session is None
+            assert app._quit_notice is None
+
+    async def test_quit_with_a_locked_gate_says_the_buffer_was_not_restored(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            before = app.device.read_parameter(8192 + 3)
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await self._load(app, pilot, screen)
+            loaded = app.device.read_parameter(8192 + 3)
+            app._gate.armed = False
+            await app.action_quit()
+            # Nothing was written, and the notice names where the original
+            # words are kept.
+            assert app.device.read_parameter(8192 + 3) == loaded != before
+            notice = app._quit_notice
+            assert notice is not None
+            assert "NOT restored" in notice and "locked" in notice
+            session = app._library_preview_session
+            assert session is not None and session.directory
+            assert session.directory in notice
+
+    async def test_quit_without_a_preview_writes_nothing(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            await _open_library(app, pilot)
+            app._gate.armed = True
+            await app.action_quit()
+            device = cast(DemoDevice, app.device)
+            assert device.parameter_writes == []
+            assert app._quit_notice is None
+
+    async def test_opening_the_library_makes_no_safety_directory(
+        self, preview_app: EmorphedApp, tmp_path: Path
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            await pilot.press("q")
+            await _until(pilot, lambda: app.screen is not screen)
+            # Browsing never touches the backup tree: the directory is made
+            # when the first preview takes its snapshot.
+            assert not (tmp_path / "safety").exists()
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await self._load(app, pilot, screen)
+            assert len(list((tmp_path / "safety").iterdir())) == 1
+
+    async def test_locked_gate_refuses_the_restore_and_keeps_the_session(
+        self, preview_app: EmorphedApp
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            before = app.device.read_parameter(8192 + 3)
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await self._load(app, pilot, screen)
+            loaded = app.device.read_parameter(8192 + 3)
+            assert loaded != before
+            session = app._library_preview_session
+            assert session is not None
+            app._gate.armed = False
+            await pilot.press("q")
+            await _until(pilot, lambda: app.screen is not screen)
+            await _until(pilot, lambda: not app._active_workers)
+            status = str(app.query_one("#status", Static).render())
+            assert "NOT restored" in status and "locked" in status
+            # Nothing was written, and the original words are still held.
+            assert app.device.read_parameter(8192 + 3) == loaded
+            assert app._library_preview_session is session
+            assert session.kinds()
+            # Arm the gate, reopen and close: the next close restores.
+            app._gate.armed = True
+            screen = await _open_library(app, pilot)
+            await pilot.press("q")
+            await _until(pilot, lambda: app.screen is not screen)
+            await _until(pilot, lambda: not app._active_workers)
+            assert app.device.read_parameter(8192 + 3) == before
+            assert app._library_preview_session is None
+
+    async def test_failed_restore_keeps_the_session_for_retry(
+        self,
+        preview_app: EmorphedApp,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        app = preview_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.armed = True
+            await self._load(app, pilot, screen)
+            session = app._library_preview_session
+            assert session is not None
+            monkeypatch.setattr(
+                PreviewSession,
+                "restore_all",
+                lambda *_args, **_kwargs: [
+                    "preset restore: read-back mismatch at offsets 3"
+                ],
+            )
+            await pilot.press("q")
+            await _until(pilot, lambda: app.screen is not screen)
+            await _until(pilot, lambda: not app._active_workers)
+            # The pre-preview words are still in the session, so reopening
+            # the library retries the restore with them.
+            assert app._library_preview_session is session
+            assert "mismatch" in str(app.query_one("#status", Static).render())
 
 
 class TestSend:
@@ -307,6 +573,107 @@ class TestImport:
             store.close()
 
 
+class TestImportReport:
+    """A run that skipped something says so in a modal, not only a line."""
+
+    async def test_skipped_programs_are_listed_in_a_popup(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "two.syx"
+        source.write_bytes(
+            fx.frame_for(banks.Kind.PRESET, 3, name="First")
+            + fx.frame_for(
+                banks.Kind.PRESET,
+                4,
+                fx.body_for(banks.Kind.PRESET, "Second", seed=9),
+                name="Second",
+            )
+        )
+        config_path = tmp_path / "config.toml"
+        cfgmod.settings().save_ui_state(
+            "import_dir", str(tmp_path), str(config_path)
+        )
+        store = libdb.store(":memory:")
+        app = _app(config_path=str(config_path), library_store=store)
+        try:
+            # One of the two is already stored, so a discard policy drops it.
+            store.insert_record(
+                fx.body_for(banks.Kind.PRESET, "First"),
+                kind=banks.Kind.PRESET,
+                source_kind="syx",
+                source_slot=3,
+                source_label="P-RAM",
+            )
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                await pilot.press("I")
+                await _until(
+                    pilot, lambda: not isinstance(app.screen, EmuLibraryScreen)
+                )
+                await pilot.press("down", "enter")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ChoiceScreen)
+                )
+                # "discard a 100% duplicate" is the third row of the policy
+                # question (per-hit, bypass, discard-full, discard-sound).
+                await pilot.press("down", "down", "enter")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ReportScreen)
+                )
+                report = cast(ReportScreen, app.screen)
+                # The pop-up carries the count and names the skipped
+                # program; the status line underneath is not enough.
+                assert "skipped 1" in report.body, report.body
+                assert "First" in report.body, report.body
+                assert "duplicate" in report.body.lower(), report.body
+                assert store.count() == 2  # noqa: PLR2004 -- one was added
+                # It is a modal over the library: closing it returns there.
+                await pilot.press("escape")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, EmuLibraryScreen)
+                )
+                assert screen is app.screen
+        finally:
+            store.close()
+
+    async def test_a_clean_run_reports_zero_skips_in_the_popup(
+        self, tmp_path: Path
+    ) -> None:
+        source = tmp_path / "clean.syx"
+        source.write_bytes(fx.frame_for(banks.Kind.PRESET, 8, name="Fresh"))
+        config_path = tmp_path / "config.toml"
+        cfgmod.settings().save_ui_state(
+            "import_dir", str(tmp_path), str(config_path)
+        )
+        store = libdb.store(":memory:")
+        app = _app(config_path=str(config_path), library_store=store)
+        try:
+            async with app.run_test() as pilot:
+                screen = await _open_library(app, pilot)
+                await pilot.press("I")
+                await _until(
+                    pilot, lambda: not isinstance(app.screen, EmuLibraryScreen)
+                )
+                await pilot.press("down", "enter")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ChoiceScreen)
+                )
+                await pilot.press("down", "down", "enter")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ReportScreen)
+                )
+                # Every run reports, so the pop-up is reliable: no skips
+                # means the counts and no list, never no pop-up.
+                report = cast(ReportScreen, app.screen)
+                assert "imported 1 row(s), skipped 0" in report.body
+                assert "skipped:" not in report.body
+                assert store.count() == 1
+                await pilot.press("escape")
+                await _until(pilot, lambda: app.screen is screen)
+        finally:
+            store.close()
+
+
 class TestCapture:
     async def test_capture_runs_off_the_ui_thread_and_stages(
         self, monkeypatch: pytest.MonkeyPatch
@@ -329,7 +696,14 @@ class TestCapture:
                 got = store.list_records(kind="midimap")
                 assert {row.source_kind for row in got} == {"device"}
                 assert {row.source_label for row in got} == {"M-RAM"}
-                assert app.screen is screen
+                # A capture reports through the same modal as an import.
+                await _until(
+                    pilot, lambda: isinstance(app.screen, ReportScreen)
+                )
+                report = cast(ReportScreen, app.screen)
+                assert "captured 16 row(s)" in report.body, report.body
+                await pilot.press("escape")
+                await _until(pilot, lambda: app.screen is screen)
         finally:
             store.close()
 

@@ -67,6 +67,7 @@ from textual.worker import get_current_worker
 
 from emorphed import edit as edmod
 from emorphed.library_capture import CaptureProgressScreen
+from emorphed.library_preview import EmuLibraryPreviewer, PreviewSession
 from emorphed.library_send import SendProgressScreen
 from emorphed.midimapui import MidimapEditScreen
 from emorphed.scan import SCAN_OFFER, ScanOfferScreen, ScanScreen
@@ -102,7 +103,7 @@ from vinsynlib.build import build_of
 from vinsynlib.cli import add_common_arguments, make_parser, validate_common
 from vinsynlib.keys import wrap_blocks as _wrap_blocks
 from vinsynlib.ui.confirm import ConfirmScreen
-from vinsynlib.ui.library import CaptureItem
+from vinsynlib.ui.library import PREVIEW_FAILED, CaptureItem, PreviewResult
 from vinsynlib.ui.modals import RatingFilter, RatingFilterScreen
 from vinsynlib.ui.work import QUIET_BRIDGE_ERRORS, BusyGate, close_when_idle
 from vinsynlib.undo import Record, UndoLog
@@ -385,6 +386,16 @@ class EmorphedApp(App[None]):
         self._library_owned = False
         self._library_shut = False
         self._library_screen: EmuLibraryScreen | None = None
+        self._library_previewer: EmuLibraryPreviewer | None = None
+        self._library_preview_session: PreviewSession | None = None
+        #: Set at quit: stops a preview's snapshot and load between
+        #: parameters so the exchange is not held for a silent unit.
+        self._preview_cancel = threading.Event()
+        #: Whether a preview worker holds the exchange right now.
+        self._preview_running = False
+        #: Set at quit when the preview buffer could not be restored;
+        #: ``main`` prints it once the terminal is handed back.
+        self._quit_notice: str | None = None
         self._library_source: StagedCaptureSource | None = None
         self._library_selection: tuple[banks.Slot, ...] | None = None
         #: Whether the favourites store was named explicitly. A demo run
@@ -549,6 +560,7 @@ class EmorphedApp(App[None]):
         """
         self._cancel_library_captures()
         self._cancel_library_sends()
+        self._preview_cancel.set()
         self._wait_for_active_workers(5.0)
         self.close_library()
         device = getattr(self, "device", None)
@@ -616,11 +628,25 @@ class EmorphedApp(App[None]):
         except Exception as exc:
             self.notify_status(f"library: {exc}", refused=True)
             return
+        # Reuse the original snapshots if a restore was deferred or failed.
+        # No directory is made here: the session creates its safety directory
+        # when the first preview takes a snapshot, so merely browsing the
+        # library never touches the backup tree.
+        session = self._library_preview_session or PreviewSession()
         source = StagedCaptureSource(region.id)
+        previewer = EmuLibraryPreviewer(
+            lambda: self.device,
+            self._gate,
+            session,
+            cancel=self._preview_cancel,
+        )
+        self._library_previewer = previewer
+        self._library_preview_session = session
         screen = EmuLibraryScreen(
             store,
             favorites=favmod,
             write_gate=self._gate,
+            previewer=previewer,
             send_handler=self.request_library_send,
             capture_source=source,
             ui_state_settings=cfgmod.settings(),
@@ -638,9 +664,202 @@ class EmorphedApp(App[None]):
         )
 
     def _library_closed(self, _result: Any = None) -> None:
+        session = self._library_preview_session
+        # An in-flight first load may still be taking its snapshot.
+        in_flight = self._exchange.locked()
+        if session is not None and session.kinds():
+            self._restore_library_preview(session)
+        elif not in_flight:
+            self._library_preview_session = None
+        self._library_previewer = None
         self._library_screen = None
         self._library_source = None
         self._library_selection = None
+
+    def _restore_library_preview(self, session: PreviewSession) -> None:
+        # Every exit below that does not start the restore keeps the session:
+        # it holds the pre-preview words, and the next close retries with it.
+        self._library_preview_session = session
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            # The restore writes 278 parameters, so it is behind the gate
+            # like every other write; a locked gate refuses it.
+            self.notify_status(
+                f"preview buffer NOT restored: {refusal}. Reopen the "
+                "library, arm the gate and close it to restore",
+                refused=True,
+            )
+            return
+        if not self._exchange.acquire(blocking=False):
+            if self._preview_running:
+                sentence = (
+                    "a preview is still running; the buffer is restored "
+                    "when it finishes"
+                )
+            else:
+                sentence = (
+                    "busy: preview buffer restore deferred; it runs when "
+                    "the library next closes"
+                )
+            self.notify_status(sentence, refused=True)
+            return
+        worker = self._library_restore_worker(session)
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _library_restore_worker(
+        self, session: PreviewSession, *, report: bool = True
+    ) -> list[str]:
+        """Restore the preview buffers (thread); returns the problems.
+
+        ``report`` says whether to put the outcome on the status line. Quit
+        passes ``False``: the library screen may be on top, where the
+        application's status bar is not reachable, and the caller awaits
+        the returned list instead.
+        """
+        try:
+            with self._busy_gate:
+                errors = session.restore_all(self.device)
+        except _BRIDGE_ERRORS as exc:
+            errors = [f"preview restore failed: {exc}"]
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        if report:
+            self.call_from_thread(
+                self._finish_library_restore, session, errors
+            )
+        return errors
+
+    async def _restore_preview_on_quit(self) -> None:
+        """Put the preview buffer back before the application exits.
+
+        Quitting with the library open, or with a restore deferred or
+        failed, used to leave the unit's edit buffer as the last preview
+        made it. The restore is a write, so it is behind the gate like the
+        close-time one. The terminal is about to be given back, so anything
+        that stops it -- a locked gate, a busy exchange, a failed read-back
+        -- is recorded in :attr:`_quit_notice` for ``main`` to print.
+        """
+        session = self._library_preview_session
+        if session is None or not session.kinds():
+            return
+        where = (
+            f"the original words are in {session.directory}"
+            if session.directory
+            else "no safety copy was written"
+        )
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self._quit_notice = (
+                f"preview buffer NOT restored: {refusal}; {where}"
+            )
+            return
+        if not self._exchange.acquire(blocking=False):
+            self._quit_notice = (
+                f"preview buffer NOT restored: the unit was busy; {where}"
+            )
+            return
+        self.notify("restoring the preview buffer before quitting...")
+        worker = self._library_restore_worker(session, report=False)
+        self._active_workers.add(id(worker))
+        try:
+            errors = cast(list[str], await worker.wait())
+        except Exception as exc:  # WorkerFailed or an unexpected fault
+            errors = [f"preview restore failed: {exc}"]
+        finally:
+            self._active_workers.discard(id(worker))
+        if errors:
+            self._quit_notice = (
+                f"preview buffer NOT restored: {' '.join(errors)}; {where}"
+            )
+        else:
+            self._library_preview_session = None
+
+    def _finish_library_restore(
+        self, session: PreviewSession, errors: list[str]
+    ) -> None:
+        # Keep the session on a failure: it still holds the pre-preview
+        # words. Reopening the library reuses it, and the next close retries
+        # the restore with them.
+        if not errors and self._library_preview_session is session:
+            self._library_preview_session = None
+        if errors:
+            self.notify_status(
+                " ".join(errors)
+                + "; reopen the library and close it to retry the restore",
+                refused=True,
+            )
+        else:
+            self.notify_status("preview buffers restored")
+
+    def request_library_preview(self, screen: EmuLibraryScreen) -> None:
+        if self._library_screen is not screen:
+            self._say_on(
+                screen, "this library is no longer the open one", refused=True
+            )
+            return
+        if self._busy:
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal = screen.preview_refusal()
+        if refusal is not None:
+            self._say_on(screen, f"preview: {refusal}", refused=True)
+            return
+        source = screen.preview_source()
+        if source is None:
+            self._say_on(screen, "no record selected", refused=True)
+            return
+        previewer = self._library_previewer
+        if previewer is None:
+            self._say_on(screen, "preview: no previewer wired", refused=True)
+            return
+        play = screen.play_after_load()
+        if not self._exchange.acquire(blocking=False):
+            self._say_on(screen, "busy", refused=True)
+            return
+        self._preview_running = True
+        worker = self._library_preview_worker(screen, previewer, *source, play)
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _library_preview_worker(
+        self,
+        screen: EmuLibraryScreen,
+        previewer: EmuLibraryPreviewer,
+        record: bytes,
+        kind: str,
+        play: bool,
+    ) -> None:
+        try:
+            with self._busy_gate:
+                result = previewer.preview(record, kind, play=play)
+        except _BRIDGE_ERRORS as exc:
+            result = PreviewResult(PREVIEW_FAILED, str(exc))
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        self.call_from_thread(self._finish_library_preview, screen, result)
+
+    def _finish_library_preview(
+        self, screen: EmuLibraryScreen, result: PreviewResult
+    ) -> None:
+        self._preview_running = False
+        if self._library_screen is screen:
+            screen.show_preview_result(result)
+        elif self._library_screen is None:
+            # The library closed while the worker still held the exchange.
+            session = self._library_preview_session
+            if session is not None and session.kinds():
+                self._restore_library_preview(session)
+            else:
+                self._library_preview_session = None
 
     def _snapshot_notes(self) -> dict[tuple[str, int], SlotNote]:
         """Copy the slot annotations now, on the main thread."""
@@ -3692,6 +3911,7 @@ class EmorphedApp(App[None]):
         # bounded by the bridge timeout, which fits inside the deadline.
         self._cancel_library_captures()
         self._cancel_library_sends()
+        self._preview_cancel.set()
         # Give in-flight workers a chance to finish before the app exits;
         # main() force-closes the device if any are still running after
         # the timeout.
@@ -3701,6 +3921,9 @@ class EmorphedApp(App[None]):
             and time.monotonic() < deadline
         ):
             await asyncio.sleep(0.05)
+        # A cancelled preview leaves the buffer partly loaded, and the
+        # library may still be open: put the original words back first.
+        await self._restore_preview_on_quit()
         self.exit()
 
 
@@ -3749,6 +3972,7 @@ Keys
   z Z       undo / undo all
   k         kind view
   L         sysex library: import, capture, send, annotate
+            in the library: l preview · p auto-play
   S         scan names
   i         what the unit says it is
   q         quit
@@ -3935,6 +4159,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: PLR0915, PLR0912, C901
     try:
         app.run()
     finally:
+        if app._quit_notice:
+            print(f"emorphed: {app._quit_notice}", file=sys.stderr)
         app.close_library()
         store.close()
         emptied = app._wait_for_active_workers(5.0)
