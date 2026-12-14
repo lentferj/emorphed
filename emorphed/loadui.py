@@ -583,6 +583,8 @@ class LoadFenceScreen(ModalScreen[bool]):
         background: $surface; padding: 1 2;
     }
     LoadFenceScreen #fence-scroll { height: 1fr; }
+    LoadFenceScreen #fence-hint { height: auto; }
+    LoadFenceScreen #fence-status { height: auto; }
     """
 
     BINDINGS: ClassVar[list[Any]] = [
@@ -611,6 +613,9 @@ class LoadFenceScreen(ModalScreen[bool]):
         with Vertical():
             with VerticalScroll(id="fence-scroll"):
                 yield Static("\n".join(self._body_lines()), id="fence-body")
+            # The keys stay visible below the scroll: the overwrite list can
+            # be 128 lines long, and guidance inside it scrolls out of sight.
+            yield Static(self._hint(), id="fence-hint")
             yield Static("", id="fence-status")
 
     def _body_lines(self) -> list[str]:
@@ -648,10 +653,24 @@ class LoadFenceScreen(ModalScreen[bool]):
             )
         return lines
 
+    def _hint(self) -> str:
+        """The persistent key line; never scrolled away with the list."""
+        count = len(self._plan.writing)
+        if self._armed:
+            return (
+                f"[bold yellow]ARMED[/bold yellow] — [b]w[/b] writes "
+                f"{count} slot(s); any other key disarms · esc/q cancel"
+            )
+        return (
+            "press [b]a[/b] to arm, then [b]w[/b] to write · "
+            "↑↓ scroll · esc/q cancel"
+        )
+
     def _refresh(self) -> None:
         self.query_one("#fence-body", Static).update(
             "\n".join(self._body_lines())
         )
+        self.query_one("#fence-hint", Static).update(self._hint())
 
     def on_key(self, event: Key) -> None:
         if event.key in (
