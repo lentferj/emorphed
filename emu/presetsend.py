@@ -104,6 +104,14 @@ class SendTarget:
     body: bytes
     name: str
     source_label: str
+    #: The name the fence showed for the target, when one did. ``None``
+    #: means no confirmed name (the library and file sends); ``""`` is a
+    #: real expectation of an empty/blank name. A target whose name has
+    #: changed since that read refuses the whole send before any write.
+    replaces: str | None = None
+    #: The body the fence showed, when one did. The safety read must still
+    #: match it, so a same-named but different program also refuses.
+    replaces_body: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -176,7 +184,7 @@ def _row_index(
     row: Any,
     *,
     writable: tuple[str, ...],
-    used: set[int],
+    used: dict[int, str],
     sequential: int,
 ) -> int:
     """The RAM index one row targets, refusing anything unwritable."""
@@ -214,9 +222,10 @@ def _row_index(
     if slot is not None and index in used:
         # Two rows claiming one stored preset is ambiguous; moving one to a
         # neighbouring slot could overwrite an unrelated preset.
+        name = str(getattr(row, "name", "") or "a row")
         raise PresetSendError(
-            f"two rows target preset {index:03d}; refusing to guess which "
-            f"one goes there"
+            f"two rows target preset {index:03d}: {used[index]!r} and "
+            f"{name!r}; refusing to guess which one goes there"
         )
     while index in used:
         index += 1
@@ -241,14 +250,14 @@ def plan(rows: Sequence[Any]) -> tuple[SendTarget, ...]:
         raise PresetSendError("choose at least one preset; nothing to send")
     writable = _writable_preset_ids()
     targets: list[SendTarget] = []
-    used: set[int] = set()
+    used: dict[int, str] = {}
     sequential = banks.region("P-RAM").first
     for row in rows:
         body = _row_body(row)
         index = _row_index(
             row, writable=writable, used=used, sequential=sequential
         )
-        used.add(index)
+        used[index] = str(getattr(row, "name", "") or "a row")
         sequential = index + 1
         targets.append(
             SendTarget(
@@ -295,6 +304,21 @@ def _read_previous(
                 f"preset {target.index:03d} read back {len(words)} words, "
                 f"not {m.PRESET_WORDS}; nothing sent"
             )
+        if target.replaces is not None:
+            actual = m.decode_name(words[: m.NAME_CHARS]).rstrip()
+            if actual != target.replaces:
+                raise PresetSendError(
+                    f"preset {target.index:03d} changed on the unit since "
+                    f"it was shown: {target.replaces!r} -> {actual!r}; "
+                    "nothing sent"
+                )
+        if target.replaces_body is not None:
+            expected = m.from_words(target.replaces_body)
+            if tuple(words) != tuple(expected):
+                raise PresetSendError(
+                    f"preset {target.index:03d} holds a different body on "
+                    "the unit than the fence showed; nothing sent"
+                )
         previous.append((target.index, tuple(words)))
     return previous
 

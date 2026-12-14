@@ -20,6 +20,7 @@ application opens, plus the legend. It imports nothing from
 from __future__ import annotations
 
 import contextlib
+import threading
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -48,6 +49,7 @@ __all__ = [
     "MidimapPickerScreen",
     "PickerPosition",
     "PresetPickerScreen",
+    "PreviewProgressScreen",
     "PromptScreen",
     "ReportScreen",
     "escape",
@@ -140,6 +142,7 @@ KEY_HINTS = _view_key(
             "d device ID",
             "k kind",
             "S scan device",
+            "s send file",
             "* rating",
             "V rating filter",
             "z undo",
@@ -562,3 +565,107 @@ class MidimapPickerScreen(ModalScreen[int | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+#: How each phase of :mod:`emu.preview` reads in the popup. The phase names
+#: are the module's; the sentences are the interface's.
+_PREVIEW_PHASES = {
+    "snapshot": "reading the edit buffer",
+    "writing": "writing the sound",
+    "checking": "reading the sound back",
+    "writing name": "writing the name (last)",
+    "checking name": "reading the name back",
+}
+
+
+class PreviewProgressScreen(ModalScreen[None]):
+    """A modal for the whole preview exchange, with a cooperative cancel.
+
+    Every key is stopped, so a second ``l`` or a cursor move cannot reach the
+    library under the dialog while the edit buffer is being written. The
+    worker checks :attr:`cancel` between words; the dialog stays mounted
+    until it actually stops. ``esc``/``q`` ask the worker to stop; the
+    snapshot refuses and the load reports its partial prefix, both read back
+    where they were written.
+    """
+
+    DEFAULT_CSS = """
+    PreviewProgressScreen { align: center middle; background: $surface; }
+    PreviewProgressScreen > Vertical {
+        width: 76%; height: auto; border: thick $accent;
+        background: $surface; padding: 1 2;
+    }
+    PreviewProgressScreen .notice { color: $warning; height: auto; }
+    PreviewProgressScreen .hint { color: $text-muted; }
+    """
+
+    BINDINGS: ClassVar[list[Any]] = [
+        Binding("escape", "request_cancel", "Cancel"),
+        Binding("q", "request_cancel", "Cancel"),
+    ]
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        #: The exchange's cooperative stop. The worker checks it between
+        #: words; it never closes a port underneath a frame.
+        self.cancel = threading.Event()
+        self._phase: str | None = None
+        self._done = 0
+        self._total = 0
+        self._notice = ""
+        self._cancelling = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("Previewing a preset", id="preview-title")
+            yield Static("starting…", id="preview-line")
+            yield Static("", id="preview-notice", classes="notice")
+            yield Static(
+                "nothing is stored · esc/q cancels after the word in flight",
+                id="preview-hint",
+                classes="hint",
+            )
+
+    def on_mount(self) -> None:
+        self._show()
+        if self._notice:
+            with contextlib.suppress(Exception):
+                self.query_one("#preview-notice", Static).update(self._notice)
+
+    def set_notice(self, text: str) -> None:
+        """One advisory line, e.g. the unreadable Compare-mode caveat."""
+        self._notice = text
+        with contextlib.suppress(Exception):
+            self.query_one("#preview-notice", Static).update(text)
+
+    def set_progress(self, phase: str, done: int, total: int) -> None:
+        """The worker's main-thread report."""
+        self._phase = phase
+        self._done = done
+        self._total = total
+        self._show()
+
+    def _show(self) -> None:
+        if self._cancelling:
+            line = "cancelling — finishing the word in flight…"
+        elif self._phase is None:
+            line = "starting…"
+        else:
+            label = _PREVIEW_PHASES.get(self._phase, self._phase)
+            line = f"{label} · {self._done}/{self._total}"
+        with contextlib.suppress(Exception):
+            self.query_one("#preview-line", Static).update(line)
+
+    def action_request_cancel(self) -> None:
+        """Ask the worker to stop; stay mounted until it actually does."""
+        if self._cancelling:
+            return
+        self._cancelling = True
+        self.cancel.set()
+        self._show()
+
+    def on_key(self, event: Any) -> None:
+        """Stop every key the screen below would otherwise act on."""
+        event.stop()
+        if event.key in ("escape", "q"):
+            self.action_request_cancel()

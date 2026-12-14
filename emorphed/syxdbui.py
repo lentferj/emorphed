@@ -52,7 +52,12 @@ __all__ = ["LIBRARY_HINTS", "EmuLibraryScreen"]
 #: would be worse than leaving it out (the same rule the application's
 #: legend follows), and the refusal still names itself when pressed.
 LIBRARY_HINTS: tuple[str, ...] = tuple(
-    block for block in _SHARED_HINTS if block != "a auto-preview"
+    # `i` opens the load mapping for every visible row, not the cursor
+    # row. Saying so in the legend is the one place a user reads before
+    # the mapping (and the bank's 128-slot capacity) surprises them.
+    "i load into P-RAM" if block == "i send" else block
+    for block in _SHARED_HINTS
+    if block != "a auto-preview"
 )
 
 

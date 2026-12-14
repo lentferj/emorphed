@@ -11,8 +11,7 @@
 """Synthetic library session, including its on-disk safety copy."""
 
 import threading
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -61,7 +60,6 @@ class Device:
         param_numbers: Sequence[int],
         *,
         cancel: threading.Event | None = None,
-        sleep: Callable[[float], None] = time.sleep,
     ) -> list[int | None]:
         # One sweep is a run of batches; each starts after the last, so the
         # batch that begins at the base marks a new sweep.
@@ -132,7 +130,7 @@ def test_session(
     )
     assert device.plays == 1
     count = params.PRESET.count
-    assert device.sweeps == [0, count, count * 2]
+    assert device.read_count == count * 3
     assert device.master_reads == [params.COMPARE_MODE]
     (copy,) = tmp_path.iterdir()
     assert backup.load(str(copy)).words == ORIGINAL
@@ -206,7 +204,7 @@ def test_mismatch(adapter: Previewer, device: Device) -> None:
     assert result.outcome == PREVIEW_MISMATCH and "51" in result.detail
     assert not device.plays
     device.drop = set(range(10))
-    result = adapter.preview(messages.to_words(ORIGINAL), KIND)
+    result = adapter.preview(BODY, KIND)
     assert "0, 1, 2, 3, 4, 5, 6, 7 +2 more" in result.detail
 
 
@@ -254,6 +252,22 @@ def test_compare(adapter: Previewer, device: Device) -> None:
     result = adapter.preview(BODY, KIND)
     assert result.outcome == PREVIEW_VERIFIED
     assert "Compare" in result.detail and "Preset menu" in result.detail
+
+
+def test_compare_notice_arrives_before_the_snapshot(
+    adapter: EmuLibraryPreviewer, device: Device
+) -> None:
+    device.compare = 1
+    seen: list[tuple[str, int, int]] = []
+
+    def notice(text: str) -> None:
+        seen.append((text, device.writes, device.read_count))
+
+    result = adapter.preview(BODY, KIND, notice=notice)
+    assert result.outcome == PREVIEW_VERIFIED
+    ((text, writes, reads),) = seen
+    assert "does not report" in text and "Preset menu" in text
+    assert writes == 0 and reads == 0
 
 
 def test_restore_retry(

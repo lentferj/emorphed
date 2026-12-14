@@ -20,13 +20,13 @@ from textual.widgets import DataTable, Static
 from emorphed.app import EmorphedApp, PresetChange
 from emorphed.demo import DemoDevice
 from emorphed.library_preview import PreviewSession
+from emorphed.loadui import LoadFenceScreen, LoadMapScreen
 from emorphed.screens import KeyHints, ReportScreen
 from emorphed.syxdbui import LIBRARY_HINTS, EmuLibraryScreen
-from emu import banks
+from emu import banks, messages
 from emu import config as cfgmod
 from emu import favorites as favmod
 from emu import syxdb as libdb
-from vinsynlib.ui.confirm import ConfirmScreen
 from vinsynlib.ui.modals import ChoiceScreen
 
 
@@ -170,7 +170,7 @@ class TestLegend:
             for key in (
                 "l preview",
                 "p auto-play",
-                "i send",
+                "i load",
                 "I import",
                 "c capture",
                 "E erase",
@@ -434,9 +434,13 @@ class TestSend:
                 app._gate.armed = True
                 await pilot.press("i")
                 await _until(
-                    pilot, lambda: isinstance(app.screen, ConfirmScreen)
+                    pilot, lambda: isinstance(app.screen, LoadMapScreen)
                 )
-                await pilot.press("y")
+                await pilot.press("A", "ctrl+s")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, LoadFenceScreen)
+                )
+                await pilot.press("a", "w")
                 device = cast(Any, app.device)
                 await _until(
                     pilot,
@@ -504,9 +508,13 @@ class TestSend:
                 }
                 await pilot.press("i")
                 await _until(
-                    pilot, lambda: isinstance(app.screen, ConfirmScreen)
+                    pilot, lambda: isinstance(app.screen, LoadMapScreen)
                 )
-                await pilot.press("y")
+                await pilot.press("A", "ctrl+s")
+                await _until(
+                    pilot, lambda: isinstance(app.screen, LoadFenceScreen)
+                )
+                await pilot.press("a", "w")
                 device = cast(Any, app.device)
                 await _until(
                     pilot,
@@ -804,3 +812,81 @@ class TestCapture:
                 assert store.count() == 0
         finally:
             store.close()
+
+
+class TestLoad:
+    @pytest.fixture
+    def load_app(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> Iterator[EmorphedApp]:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        store = libdb.store(":memory:")
+        try:
+            _insert(store, slot=0, name="Alphabet")
+            _insert(store, slot=1, name="Beta")
+            yield _app(
+                library_store=store,
+                config_path=str(tmp_path / "config.toml"),
+            )
+        finally:
+            store.close()
+
+    async def test_i_maps_a_library_row_into_ram(
+        self, load_app: EmorphedApp
+    ) -> None:
+        app = load_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.toggle()
+            await pilot.press("i")
+            await _until(pilot, lambda: isinstance(app.screen, LoadMapScreen))
+            mapping = app.screen
+            assert isinstance(mapping, LoadMapScreen)
+            await pilot.press("space")
+            await pilot.pause()
+            source = mapping.query_one("#source-table", DataTable)
+            assert source.get_row_at(0)[2] == "000"
+            # The second row is left unassigned; ctrl+s accepts the subset.
+            assert source.get_row_at(1)[2] == "—"
+            await pilot.press("ctrl+s")
+            await _until(
+                pilot, lambda: isinstance(app.screen, LoadFenceScreen)
+            )
+            await pilot.press("a")
+            await pilot.press("w")
+            status = screen.query_one("#library-status", Static)
+            await _until(
+                pilot,
+                lambda: "wrote 1 preset(s)" in str(status.render()),
+            )
+            await _until(pilot, lambda: not app._active_workers)
+            assert cast(DemoDevice, app.device).read_preset(
+                0
+            ) == messages.from_words(
+                fx.body_for(banks.Kind.PRESET, "Alphabet")
+            )
+
+    async def test_cancelling_the_mapping_retires_the_session(
+        self, load_app: EmorphedApp
+    ) -> None:
+        app = load_app
+        async with app.run_test() as pilot:
+            screen = await _open_library(app, pilot)
+            app._gate.toggle()
+            await pilot.press("i")
+            await _until(pilot, lambda: isinstance(app.screen, LoadMapScreen))
+            owner = app._map_owner
+            assert owner is not None
+            await pilot.press("escape")
+            await _until(pilot, lambda: app.screen is screen)
+            await pilot.pause()
+            assert app._map_owner is None
+            status = screen.query_one("#library-status", Static)
+            assert "load cancelled" in str(status.render())
+            # A stale fence callback from the cancelled session is refused
+            # by the token and writes nothing.
+            writes = list(cast(Any, app.device).preset_writes)
+            app._load_fired(screen, cast(Any, object()), True, owner)
+            await pilot.pause()
+            assert "no longer the open one" in str(status.render())
+            assert cast(Any, app.device).preset_writes == writes

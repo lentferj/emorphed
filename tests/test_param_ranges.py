@@ -16,7 +16,7 @@ import pytest
 
 from emorphed.demo import DemoDevice
 from emu import messages as m
-from emu.bridge import PARAM_GAP, MorpheusBridge
+from emu.bridge import MorpheusBridge
 
 
 class _In:
@@ -77,30 +77,32 @@ def test_compare_mode_is_read_only() -> None:
     assert out.sent == [list(m.parameter_request(326, device=0))]
 
 
-def test_ordered_reads_with_one_gap() -> None:
+def test_ordered_reads_need_no_gap() -> None:
     incoming = _In(
         m.parameter_data(8192, 1234, device=0),
         m.parameter_data(8704, 5678, device=0),
     )
     bridge = MorpheusBridge(incoming, _Out(), device_id=0)
-    gaps: list[float] = []
-    assert bridge.read_parameters([8192, 8704], sleep=gaps.append) == [
-        1234,
-        5678,
-    ]
-    assert gaps == [PARAM_GAP]
+    # The reply is the pacing: no sleep is taken between the two requests.
+    assert bridge.read_parameters([8192, 8704]) == [1234, 5678]
 
 
-def test_cancel_during_gap() -> None:
+def test_cancel_stops_before_the_next_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cancel = threading.Event()
     out = _Out()
     incoming = _In(m.parameter_data(8192, 5, device=0))
     bridge = MorpheusBridge(incoming, out, device_id=0)
-    values = bridge.read_parameters(
-        [8192, 8704, 2048], cancel=cancel, sleep=lambda _s: cancel.set()
-    )
+
+    def read_one(param: int) -> int:
+        cancel.set()
+        return 5
+
+    monkeypatch.setattr(bridge, "read_parameter", read_one)
+    values = bridge.read_parameters([8192, 8704, 2048], cancel=cancel)
     assert values == [5, None, None]
-    assert len(out.sent) == 1
+    assert len(out.sent) == 0
 
 
 def test_demo_edit_buffers() -> None:

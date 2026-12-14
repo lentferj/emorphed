@@ -11,8 +11,7 @@
 """Synthetic preset edit-buffer exchanges; no stored slots or ports."""
 
 import threading
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 import pytest
 
@@ -50,7 +49,6 @@ class Buffer:
         param_numbers: Sequence[int],
         *,
         cancel: threading.Event | None = None,
-        sleep: Callable[[float], None] = time.sleep,
     ) -> list[int | None]:
         values: list[int | None] = [None] * len(param_numbers)
         for i, number in enumerate(param_numbers):
@@ -124,8 +122,11 @@ def test_silent_readback_reports_every_unreached_offset() -> None:
     result = preview.load(
         device, preview.plan(BODY, KIND), sleep=lambda _: None
     )
-    assert result.written == COUNT
-    assert result.mismatches == tuple(range(40, COUNT))
+    # The sound words are read back from offset 12; the silent batch is
+    # 37-44 and everything after it is unreached. The name is not written
+    # at all when the sound did not read back, so 266 words were attempted.
+    assert result.written == COUNT - preview.NAME_WORDS
+    assert result.mismatches == (40, *range(45, COUNT))
     assert max(device.reads) < 40 + preview.READ_BATCH
 
 
@@ -142,22 +143,37 @@ def test_load_pacing_and_restore() -> None:
     before = preview.snapshot(device, KIND)
     assert before == preview.Snapshot(KIND, ORIGINAL)
     gaps: list[float] = []
-    calls: list[tuple[int, int, int]] = []
+    calls: list[tuple[str, int, int]] = []
 
-    def progress(done: int, total: int) -> None:
-        calls.append((done, total, len(gaps)))
+    def progress(phase: str, done: int, total: int) -> None:
+        calls.append((phase, done, total))
 
     result = preview.load(
         device, preview.plan(BODY, KIND), sleep=gaps.append, progress=progress
     )
     assert result == preview.LoadResult((), False, COUNT)
-    assert device.writes == list(range(COUNT))
+    # Sound words first, the twelve name words last.
+    assert device.writes == [
+        *range(preview.NAME_WORDS, COUNT),
+        *range(preview.NAME_WORDS),
+    ]
     assert tuple(device.words) == TARGET
-    assert gaps == [PARAM_GAP] * (COUNT - 1)
-    assert calls == [(i, COUNT, i) for i in range(COUNT)]
+    body = COUNT - preview.NAME_WORDS
+    assert gaps == [PARAM_GAP] * (body // preview.WRITE_BURST)
+    assert calls[0] == ("writing", 0, body)
+    assert ("writing name", 0, preview.NAME_WORDS) in calls
+    assert calls[-1] == (
+        "checking name",
+        preview.NAME_WORDS,
+        preview.NAME_WORDS,
+    )
     assert preview.restore(device, before, sleep=gaps.append) == result
     assert tuple(device.words) == ORIGINAL
-    assert device.reads == list(range(COUNT)) * 3
+    body_reads = [
+        *range(preview.NAME_WORDS, COUNT),
+        *range(preview.NAME_WORDS),
+    ]
+    assert device.reads == [*range(COUNT), *body_reads, *body_reads]
 
 
 def test_dropped_write_and_silent_read() -> None:
@@ -166,17 +182,20 @@ def test_dropped_write_and_silent_read() -> None:
     result = preview.load(
         device, preview.plan(BODY, KIND), sleep=lambda _: None
     )
-    assert result == preview.LoadResult((51,), False, COUNT)
+    # A sound word disagreed, so the name was never written.
+    assert result == preview.LoadResult(
+        (51,), False, COUNT - preview.NAME_WORDS
+    )
     device.drop = 98
     device.silent = 42
     restored = preview.restore(
         device, preview.Snapshot(KIND, ORIGINAL), sleep=lambda _: None
     )
-    # The read-back stops at the batch holding the silent word (41-48);
-    # the dropped write at 98 is among the offsets it never reached, and
-    # unreached offsets are mismatches, never agreement.
+    # The sound read-back starts at offset 12; its silent batch is 37-44,
+    # so 43 and 44 agree and 45 onwards were never reached. The dropped
+    # write at 98 is among those unreached offsets, never an agreement.
     assert restored == preview.LoadResult(
-        (42, *range(49, COUNT)), False, COUNT
+        (42, *range(45, COUNT)), False, COUNT - preview.NAME_WORDS
     )
 
 
@@ -190,6 +209,10 @@ def test_cancel_still_reads_back_written_prefix() -> None:
         cancel=device.cancel,
         sleep=lambda _: None,
     )
+    # The sound words are written first; a cancel after nine of them leaves
+    # the name untouched and reads back exactly what was sent.
     assert result == preview.LoadResult((), True, limit)
-    assert device.reads == device.writes == list(range(limit))
-    assert tuple(device.words) == TARGET[:limit] + ORIGINAL[limit:]
+    assert device.reads == device.writes == list(range(12, 12 + limit))
+    expected = list(ORIGINAL)
+    expected[12 : 12 + limit] = TARGET[12 : 12 + limit]
+    assert tuple(device.words) == tuple(expected)

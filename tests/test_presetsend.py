@@ -218,8 +218,16 @@ class TestPlan:
             presetsend.plan([_row(0, label="P-CARD")])
 
     def test_two_rows_for_one_slot_are_refused(self) -> None:
-        with pytest.raises(presetsend.PresetSendError, match="refusing"):
-            presetsend.plan([_row(4), _row(4, seed=1)])
+        with pytest.raises(
+            presetsend.PresetSendError,
+            match=r"preset 004: 'First' and 'Second'.*refusing",
+        ):
+            presetsend.plan(
+                [
+                    _row(4, name="First"),
+                    _row(4, seed=1, name="Second"),
+                ]
+            )
 
     def test_rows_without_a_slot_are_allocated_in_order(self) -> None:
         targets = presetsend.plan([_row(None), _row(None, seed=1)])
@@ -414,3 +422,56 @@ class TestTheMidiMapEditorStillWorks:
         frame = m.midimap_data(words, number=0)
         assert len(frame) == m.MIDIMAP_DATA_BYTES
         assert mm.PARAM_BASE == 2048  # noqa: PLR2004
+
+
+class TestTheFenceCheck:
+    """A load's fence names the target; the safety read must still match."""
+
+    def test_a_changed_name_refuses_before_any_write(
+        self, tmp_path: Any
+    ) -> None:
+        device = _Device()
+        target = presetsend.SendTarget(
+            index=4,
+            body=fx.body_for(banks.Kind.PRESET, "New"),
+            name="New",
+            source_label="P-RAM",
+            replaces="Not the current name",
+        )
+        with pytest.raises(presetsend.PresetSendError, match="changed"):
+            presetsend.execute(device, [target], directory=str(tmp_path))
+        assert not device.writes
+
+    def test_a_changed_body_with_the_same_name_refuses(
+        self, tmp_path: Any
+    ) -> None:
+        device = _Device()
+        current = device.read_preset(4)
+        name = m.decode_name(current[: m.NAME_CHARS]).rstrip()
+        target = presetsend.SendTarget(
+            index=4,
+            body=fx.body_for(banks.Kind.PRESET, "New", seed=3),
+            name="New",
+            source_label="P-RAM",
+            replaces=name,
+            replaces_body=fx.body_for(banks.Kind.PRESET, "Other", seed=4),
+        )
+        with pytest.raises(presetsend.PresetSendError, match="different body"):
+            presetsend.execute(device, [target], directory=str(tmp_path))
+        assert not device.writes
+
+    def test_an_unchanged_fence_target_is_written(self, tmp_path: Any) -> None:
+        device = _Device()
+        current = device.read_preset(4)
+        name = m.decode_name(current[: m.NAME_CHARS]).rstrip()
+        target = presetsend.SendTarget(
+            index=4,
+            body=fx.body_for(banks.Kind.PRESET, "New", seed=5),
+            name="New",
+            source_label="P-RAM",
+            replaces=name,
+            replaces_body=m.to_words(current),
+        )
+        outcome = presetsend.execute(device, [target], directory=str(tmp_path))
+        assert outcome.sent == (4,)
+        assert device.writes == [4]

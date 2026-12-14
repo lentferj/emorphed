@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from emu import banks, params, records
@@ -462,7 +462,6 @@ class DemoDevice:
         param_numbers: Sequence[int],
         *,
         cancel: threading.Event | None = None,
-        sleep: Callable[[float], None] = time.sleep,
     ) -> list[int | None]:
         """No pacing in demo mode; cancelled reads still occupy None slots."""
         values: list[int | None] = [None] * len(param_numbers)

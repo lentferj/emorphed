@@ -58,7 +58,14 @@ from emu import syxdb as libdb
 from emu.device import Device
 from vinsynlib import render, syxdb
 
-__all__ = ["UsageError", "preflight", "register", "run"]
+__all__ = [
+    "FileSendPlan",
+    "UsageError",
+    "plan_file_send",
+    "preflight",
+    "register",
+    "run",
+]
 
 #: Context lines before an import's issue list is bounded. The remaining
 #: count is always printed, so a bounded report cannot read as a whole one.
@@ -799,6 +806,38 @@ def _cmd_file_send(args: argparse.Namespace, device: Device | None) -> int:
     return _report_send_outcome(outcome, len(targets))
 
 
+@dataclass(frozen=True)
+class FileSendPlan:
+    """One file's preset rows resolved to their RAM targets.
+
+    ``source`` is the reader's report (path, container, every record and
+    issue); ``skipped`` counts the records of another kind, which this build
+    has no write message for. Nothing here has touched the unit.
+    """
+
+    source: importer.ImportSource
+    targets: tuple[presetsend.SendTarget, ...]
+    skipped: int
+
+
+def plan_file_send(path: str, slot: int | None = None) -> FileSendPlan:
+    """Read one file and plan every preset it holds, before any port.
+
+    This is the shared half of ``db-file-send`` and the interactive
+    ``s`` send, so the two cannot drift on provenance, skipping or target
+    placement. Raises the readers' or planner's ``ValueError`` unchanged
+    when the file cannot be sent; the caller says "nothing sent".
+    """
+    source = importer.read_import(path)
+    rows, skipped = _file_rows(source, slot=slot)
+    if not rows:
+        raise ValueError(
+            "the file holds no preset records; only presets have a write "
+            "message in this build"
+        )
+    return FileSendPlan(source, presetsend.plan(rows), skipped)
+
+
 def _plan_file_send(
     args: argparse.Namespace,
 ) -> tuple[presetsend.SendTarget, ...]:
@@ -806,22 +845,18 @@ def _plan_file_send(
 
     Raises ``ValueError`` (the file readers' and the planner's own type)
     with a sentence naming what is wrong; the caller adds "nothing sent".
-    The summary line is printed first, so a file whose only records are
-    another kind says how many it held.
+    The summary line is printed once the whole plan exists, so a file whose
+    only records are another kind says how many it held.
     """
-    source = importer.read_import(args.file)
-    rows, skipped = _file_rows(source, slot=args.slot)
+    plan = plan_file_send(args.file, args.slot)
+    skipped = plan.skipped
     print(
-        f"{source.path}: {source.format}, {len(source.records)} record(s), "
-        f"{len(rows)} preset(s)"
+        f"{plan.source.path}: {plan.source.format}, "
+        f"{len(plan.source.records)} record(s), "
+        f"{len(plan.targets)} preset(s)"
         + (f", {skipped} non-preset record(s) skipped" if skipped else "")
     )
-    if not rows:
-        raise ValueError(
-            "the file holds no preset records; only presets have a write "
-            "message in this build"
-        )
-    return presetsend.plan(rows)
+    return plan.targets
 
 
 def _cmd_capture(  # noqa: C901, PLR0911 -- one exit per honest outcome

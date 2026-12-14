@@ -87,7 +87,10 @@ BANK_TIMEOUT = 40.0
 #: **guess** in this direction. Measuring it is a TODO item.
 PRESET_GAP = 0.100
 
-#: Delay between parameter reads: a guess until measured (TODO 12 / B5).
+#: Gap between parameter **write** bursts: still a guess until measured
+#: (TODO 12 / B5). Reads need none -- each request waits for the previous
+#: reply -- and a write burst is eight frames, well inside the 566-byte
+#: Preset Data frame the unit already receives without an inter-byte pause.
 PARAM_GAP = 0.01
 
 
@@ -607,17 +610,17 @@ class MorpheusBridge:
         param_numbers: Sequence[int],
         *,
         cancel: threading.Event | None = None,
-        sleep: Callable[[float], None] = time.sleep,
     ) -> list[int | None]:
-        """Read in order, leaving None for silence and all cancelled reads."""
+        """Read in order, leaving None for silence and all cancelled reads.
+
+        No artificial gap: :meth:`read_parameter` sends the next request only
+        after the previous reply has arrived, so the reply is the pacing. An
+        extra sleep would only add the latency it was meant to protect.
+        """
         values: list[int | None] = [None] * len(param_numbers)
         for index, number in enumerate(param_numbers):
             if cancel is not None and cancel.is_set():
                 break
-            if index:
-                sleep(PARAM_GAP)
-                if cancel is not None and cancel.is_set():
-                    break
             values[index] = self.read_parameter(number)
         return values
 

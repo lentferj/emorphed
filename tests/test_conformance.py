@@ -85,13 +85,15 @@ def test_keys_match_the_family() -> None:
 
 def test_the_legend_matches_the_family() -> None:
     # select=True here even though the binding check above says False: the
-    # legend is a promise about which keys work, and this one does. The two
-    # problems left are the `v` rename the docstring above records and
-    # nothing else.
+    # legend is a promise about which keys work, and this one does. The
+    # `v` rename is the family-wide divergence the docstring above records.
+    # `s send file` is this instrument's own action -- the family has no
+    # SysEx file send -- and is declared here for the same reason.
     problems = conformance.check_legend(KEY_HINTS, extras=EXTRA_HINTS)
     assert set(problems) == {
         "the legend is missing 'F favourites view'",
         "the legend shows 'v favourites view', which is not in the family's",
+        "the legend shows 's send file', which is not in the family's",
     }, "\n".join(problems)
 
 

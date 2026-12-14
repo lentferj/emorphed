@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import os
 import sys
 import threading
 import time
@@ -69,13 +70,16 @@ from emorphed import edit as edmod
 from emorphed.library_capture import CaptureProgressScreen
 from emorphed.library_preview import EmuLibraryPreviewer, PreviewSession
 from emorphed.library_send import SendProgressScreen
+from emorphed.loadui import LoadFenceScreen, LoadMapScreen, MappingChoice
 from emorphed.midimapui import MidimapEditScreen
+from emorphed.picker import FilePickerScreen
 from emorphed.scan import SCAN_OFFER, ScanOfferScreen, ScanScreen
 from emorphed.screens import (
     KEY_HINTS,
     KeyHints,
     MidimapPickerScreen,
     PresetPickerScreen,
+    PreviewProgressScreen,
     PromptScreen,
     ReportScreen,
 )
@@ -87,7 +91,7 @@ from emorphed.syxdblib import (
 from emorphed.syxdbui import EmuLibraryScreen
 from emorphed.text import literal
 from emu import backup as bkmod
-from emu import banks, presetsend
+from emu import banks, fileload, importer, loadplan, presetsend
 from emu import capture as capmod
 from emu import catalog as cat
 from emu import config as cfgmod
@@ -99,12 +103,13 @@ from emu import syxdb as libdb
 from emu.config import UNSET
 from emu.device import Device
 from emu.favorites import Favorite, Favorites
+from emu.loadplan import Destination, SourceItem
 from vinsynlib.build import build_of
 from vinsynlib.cli import add_common_arguments, make_parser, validate_common
 from vinsynlib.keys import wrap_blocks as _wrap_blocks
 from vinsynlib.ui.confirm import ConfirmScreen
 from vinsynlib.ui.library import PREVIEW_FAILED, CaptureItem, PreviewResult
-from vinsynlib.ui.modals import RatingFilter, RatingFilterScreen
+from vinsynlib.ui.modals import ChoiceScreen, RatingFilter, RatingFilterScreen
 from vinsynlib.ui.work import QUIET_BRIDGE_ERRORS, BusyGate, close_when_idle
 from vinsynlib.undo import Record, UndoLog
 
@@ -303,6 +308,7 @@ class EmorphedApp(App[None]):
         # own row selection, so it arrives as RowSelected instead.
         Binding("r", "read_names", "Read names"),
         Binding("S", "scan_device", "Scan device"),
+        Binding("s", "send_file", "Send file"),
         Binding("left_square_bracket", "channel_down", "Channel -"),
         Binding("right_square_bracket", "channel_up", "Channel +"),
         Binding("c", "pick_channel", "Set channel"),
@@ -386,6 +392,10 @@ class EmorphedApp(App[None]):
         self._library_owned = False
         self._library_shut = False
         self._library_screen: EmuLibraryScreen | None = None
+        #: The load-mapping session in flight. A token, not a screen: the
+        #: library and a file send both run this pipeline, and a stale
+        #: callback must be refused whoever started it.
+        self._map_owner: object | None = None
         self._library_previewer: EmuLibraryPreviewer | None = None
         self._library_preview_session: PreviewSession | None = None
         #: Set at quit: stops a preview's snapshot and load between
@@ -393,6 +403,9 @@ class EmorphedApp(App[None]):
         self._preview_cancel = threading.Event()
         #: Whether a preview worker holds the exchange right now.
         self._preview_running = False
+        #: The modal a running preview is showing, so quit can cancel it and
+        #: the finishing worker can pop exactly that screen.
+        self._preview_progress: PreviewProgressScreen | None = None
         #: Set at quit when the preview buffer could not be restored;
         #: ``main`` prints it once the terminal is handed back.
         self._quit_notice: str | None = None
@@ -561,6 +574,9 @@ class EmorphedApp(App[None]):
         self._cancel_library_captures()
         self._cancel_library_sends()
         self._preview_cancel.set()
+        with contextlib.suppress(Exception):
+            if self._preview_progress is not None:
+                self._preview_progress.cancel.set()
         self._wait_for_active_workers(5.0)
         self.close_library()
         device = getattr(self, "device", None)
@@ -673,6 +689,7 @@ class EmorphedApp(App[None]):
             self._library_preview_session = None
         self._library_previewer = None
         self._library_screen = None
+        self._map_owner = None
         self._library_source = None
         self._library_selection = None
 
@@ -802,7 +819,7 @@ class EmorphedApp(App[None]):
                 screen, "this library is no longer the open one", refused=True
             )
             return
-        if self._busy:
+        if self._busy or self._preview_running:
             self._say_on(screen, "busy", refused=True)
             return
         refusal = screen.preview_refusal()
@@ -821,36 +838,85 @@ class EmorphedApp(App[None]):
         if not self._exchange.acquire(blocking=False):
             self._say_on(screen, "busy", refused=True)
             return
+        progress = PreviewProgressScreen()
         self._preview_running = True
-        worker = self._library_preview_worker(screen, previewer, *source, play)
+        self._preview_progress = progress
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._preview_running = False
+            self._preview_progress = None
+            self._exchange.release()
+            raise
+        worker = self._library_preview_worker(
+            screen, previewer, *source, play, progress
+        )
         self._active_workers.add(id(worker))
         if worker.is_finished:
             self._active_workers.discard(id(worker))
 
     @work(thread=True)
-    def _library_preview_worker(
+    def _library_preview_worker(  # noqa: PLR0913, PLR0917
         self,
         screen: EmuLibraryScreen,
         previewer: EmuLibraryPreviewer,
         record: bytes,
         kind: str,
         play: bool,
+        progress: PreviewProgressScreen,
     ) -> None:
+        def report(phase: str, done: int, total: int) -> None:
+            self.call_from_thread(
+                self._preview_progress_update, phase, done, total
+            )
+
+        def notice(text: str) -> None:
+            self.call_from_thread(self._preview_notice, text)
+
         try:
             with self._busy_gate:
-                result = previewer.preview(record, kind, play=play)
+                result = previewer.preview(
+                    record,
+                    kind,
+                    play=play,
+                    progress=report,
+                    notice=notice,
+                    cancel=progress.cancel,
+                )
         except _BRIDGE_ERRORS as exc:
             result = PreviewResult(PREVIEW_FAILED, str(exc))
         finally:
             self._exchange.release()
             with contextlib.suppress(Exception):
                 self._active_workers.discard(id(get_current_worker()))
-        self.call_from_thread(self._finish_library_preview, screen, result)
+        self.call_from_thread(
+            self._finish_library_preview, screen, result, progress
+        )
+
+    def _preview_progress_update(
+        self, phase: str, done: int, total: int
+    ) -> None:
+        screen = self.screen
+        if isinstance(screen, PreviewProgressScreen):
+            screen.set_progress(phase, done, total)
+
+    def _preview_notice(self, text: str) -> None:
+        screen = self.screen
+        if isinstance(screen, PreviewProgressScreen):
+            screen.set_notice(text)
 
     def _finish_library_preview(
-        self, screen: EmuLibraryScreen, result: PreviewResult
+        self,
+        screen: EmuLibraryScreen,
+        result: PreviewResult,
+        progress: PreviewProgressScreen | None = None,
     ) -> None:
         self._preview_running = False
+        if progress is not None and self._preview_progress is progress:
+            self._preview_progress = None
+        with contextlib.suppress(Exception):
+            if progress is not None and self.screen is progress:
+                self.pop_screen()
         if self._library_screen is screen:
             screen.show_preview_result(result)
         elif self._library_screen is None:
@@ -1133,36 +1199,523 @@ class EmorphedApp(App[None]):
     # --- the library's send to the unit ------------------------------------
 
     def request_library_send(self, bank: Any) -> None:
-        """Plan a library selection for the unit, then confirm and start.
+        """Open the load mapping for the rows on screen (``i``).
 
-        Called by the shared library screen's ``i`` with a frozen bank.
-        Planning happens here, on the main thread, so an unwritable row, a
-        duplicate target or an overrun refuses before the confirmation is
-        even asked. Every refusal is raised as ``ValueError``: the screen
-        renders it as the send's result. Nothing is sent until the
-        confirmation returns yes.
+        Called by the shared library screen with the frozen visible rows.
+        The gate is checked before anything is read, then the destination
+        names are read -- one Preset List Request, silent -- so the
+        mapping can name what each P-RAM slot holds. The mapping and the
+        fence write nothing; the mapping's answer goes to the target read,
+        the fence, and finally the same fenced ``presetsend.execute`` every
+        other send uses. Refusals that can be decided here are raised as
+        ``ValueError`` so the shared screen renders them as the send result.
         """
+        screen = self._library_screen
+        if screen is None:
+            raise ValueError("this library is no longer the open one")
         refusal = self._gate.refuse()
         if refusal is not None:
-            raise ValueError(refusal)
+            raise ValueError(f"load: {refusal}; nothing sent")
         if self._busy:
             raise ValueError("busy")
-        targets = presetsend.plan(list(getattr(bank, "rows", ()) or ()))
-        text = (
-            f"Write {len(targets)} preset(s) to "
-            f"{banks.region('P-RAM').label}?\n"
-            "Every target is read and safety-copied first; each write is "
-            "read back, and an agreed one can be undone with z."
+        rows = tuple(getattr(bank, "rows", ()) or ())
+        if not rows:
+            raise ValueError("load: no rows selected; nothing to load")
+        kinds = {str(getattr(row, "kind", "") or "") for row in rows}
+        if kinds != {banks.Kind.PRESET}:
+            raise ValueError(
+                "load covers presets only; a hyperpreset or midimap row "
+                "has no P-RAM target"
+            )
+        items = tuple(
+            SourceItem(
+                body=bytes(getattr(row, "record", b"")),
+                name=str(getattr(row, "name", "") or ""),
+                source_label=str(getattr(row, "source_label", "") or ""),
+                source_slot=getattr(row, "slot", None),
+            )
+            for row in rows
         )
-        self.push_screen(
-            ConfirmScreen(text, confirm="Write", danger=True),
-            lambda yes: self._send_confirmed(targets, yes),
+        self._begin_mapping(screen, items)
+
+    def _begin_mapping(
+        self,
+        screen: Any,
+        items: tuple[SourceItem, ...],
+        *,
+        initial: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        """Claim the exchange and start reading the P-RAM names.
+
+        Shared by the library send and a file send from another region:
+        both read the destination names first, then run the same mapping,
+        fence and fenced write on the main thread. ``screen`` is where
+        refusals are said; ``None`` (the file path has no library screen)
+        falls back to the main status line. Raises ``ValueError("busy")``
+        when the exchange is already held.
+        """
+        if not self._exchange.acquire(blocking=False):
+            raise ValueError("busy")
+        progress = CaptureProgressScreen("P-RAM names", 1)
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._library_token = None
+            self._exchange.release()
+            raise
+        owner = object()
+        self._map_owner = owner
+        self.call_after_refresh(
+            self._start_load_names,
+            screen,
+            items,
+            progress,
+            token,
+            owner,
+            initial,
         )
 
-    def _send_confirmed(self, targets: Any, confirmed: bool | None) -> None:
+    def _start_load_names(  # noqa: PLR0913, PLR0917 -- mapping session handles
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+        owner: object,
+        initial: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        if token is not self._library_token:
+            return
+        worker = self._load_names_worker(
+            screen, items, progress, token, owner, initial
+        )
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _load_names_worker(  # noqa: PLR0913, PLR0917 -- mapping session handles
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+        owner: object,
+        initial: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        """**MIDI only.** One silent name list; the mapping waits."""
+        names: list[str] | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                # One request cannot be interrupted once sent, but a
+                # request already cancelled is not sent at all. The
+                # empty list routes to ``_finish_load_names``, which
+                # reports the cancellation before trusting any names.
+                if not progress.cancel.is_set():
+                    names = self.device.names(banks.Kind.PRESET)
+                else:
+                    names = []
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        if failure is not None:
+            self.call_from_thread(
+                self._load_names_failed,
+                screen,
+                progress,
+                token,
+                str(failure) or failure.__class__.__name__,
+                owner,
+            )
+        elif names is not None:
+            self.call_from_thread(
+                self._finish_load_names,
+                screen,
+                items,
+                names,
+                progress,
+                token,
+                owner,
+                initial,
+            )
+
+    def _load_names_failed(
+        self,
+        screen: EmuLibraryScreen,
+        progress: CaptureProgressScreen,
+        token: object,
+        message: str,
+        owner: object,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        self._map_owner = None
+        self._say_on(
+            screen,
+            f"load: could not read P-RAM names: {literal(message)}; "
+            "nothing loaded",
+            refused=True,
+        )
+
+    def _finish_load_names(  # noqa: PLR0913, PLR0917
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        names: list[str],
+        progress: CaptureProgressScreen,
+        token: object,
+        owner: object,
+        initial: tuple[tuple[int, int], ...] = (),
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        if progress.cancel.is_set():
+            if self._map_owner is owner:
+                self._map_owner = None
+            self._say_on(
+                screen,
+                "load cancelled while reading P-RAM names; nothing sent",
+                refused=False,
+            )
+            return
+        if self._map_owner is not owner:
+            self._say_on(
+                screen,
+                "load: this selection is no longer the open one",
+                refused=True,
+            )
+            return
+        region = banks.region("P-RAM")
+        if len(names) < region.count:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                f"load: read {len(names)} preset name(s), not {region.count}; "
+                "the destination names cannot be trusted, so nothing loaded",
+                refused=True,
+            )
+            return
+        # The list is every preset in display order: P-RAM first, then ROM
+        # and card. Only the P-RAM prefix is a destination.
+        destination = {slot: names[slot] for slot in range(region.count)}
+        self.push_screen(
+            LoadMapScreen(items, destination, initial=initial),
+            lambda choice: self._load_chosen(
+                screen, items, destination, choice, owner
+            ),
+        )
+
+    def _load_chosen(  # noqa: PLR0911
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        names: dict[int, str],
+        choice: MappingChoice | None,
+        owner: object,
+    ) -> None:
+        """After the mapping: read the mapped target bodies, then fence."""
+        if choice is None:
+            self._map_owner = None
+            self._say_on(screen, "load cancelled; nothing sent", refused=False)
+            return
+        if self._map_owner is not owner:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                "load: this selection is no longer the open one",
+                refused=True,
+            )
+            return
+        if self._busy:
+            self._map_owner = None
+            self._say_on(screen, "busy", refused=True)
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self._map_owner = None
+            self._say_on(
+                screen, f"load: {refusal}; nothing sent", refused=True
+            )
+            return
+        pairs = choice.pairs
+        if not pairs:
+            self._map_owner = None
+            self._say_on(
+                screen, "load: no rows assigned; nothing sent", refused=True
+            )
+            return
+        region = banks.region("P-RAM")
+        slots = sorted({slot for _index, slot in pairs})
+        if any(not 0 <= slot < region.count for slot in slots):
+            self._map_owner = None
+            self._say_on(
+                screen,
+                f"load: a target is outside 000-{region.count - 1:03d}; "
+                "nothing sent",
+                refused=True,
+            )
+            return
+        selected = tuple(banks.Slot(region, slot) for slot in slots)
+        if not self._exchange.acquire(blocking=False):
+            self._map_owner = None
+            self._say_on(screen, "busy", refused=True)
+            return
+        progress = CaptureProgressScreen("P-RAM targets", len(selected))
+        token = object()
+        self._library_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._library_token = None
+            self._map_owner = None
+            self._exchange.release()
+            raise
+        self.call_after_refresh(
+            self._start_load_targets,
+            screen,
+            items,
+            pairs,
+            names,
+            selected,
+            progress,
+            token,
+            owner,
+        )
+
+    def _start_load_targets(  # noqa: PLR0913, PLR0917
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        pairs: tuple[tuple[int, int], ...],
+        names: dict[int, str],
+        selected: tuple[banks.Slot, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+        owner: object,
+    ) -> None:
+        if token is not self._library_token:
+            return
+        worker = self._load_targets_worker(
+            screen, items, pairs, names, selected, progress, token, owner
+        )
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _load_targets_worker(  # noqa: PLR0913, PLR0917
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        pairs: tuple[tuple[int, int], ...],
+        names: dict[int, str],
+        selected: tuple[banks.Slot, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+        owner: object,
+    ) -> None:
+        """**MIDI only.** Read exactly the mapped P-RAM targets."""
+        outcome: capmod.CaptureOutcome | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                outcome = capmod.capture(
+                    self.device,
+                    selected,
+                    cancel=progress.cancel,
+                    progress=lambda slot, done, total, **counts: (
+                        self.call_from_thread(
+                            progress.update_progress, done, **counts
+                        )
+                    ),
+                )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        if failure is not None:
+            self.call_from_thread(
+                self._load_targets_failed,
+                screen,
+                progress,
+                token,
+                str(failure) or failure.__class__.__name__,
+                owner,
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_load_targets,
+                screen,
+                items,
+                pairs,
+                names,
+                progress,
+                outcome,
+                token,
+                owner,
+            )
+
+    def _load_targets_failed(
+        self,
+        screen: EmuLibraryScreen,
+        progress: CaptureProgressScreen,
+        token: object,
+        message: str,
+        owner: object,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        self._map_owner = None
+        self._say_on(
+            screen,
+            f"load: could not read the target slots: {literal(message)}; "
+            "nothing sent",
+            refused=True,
+        )
+
+    def _finish_load_targets(  # noqa: PLR0911, PLR0913, PLR0917
+        self,
+        screen: EmuLibraryScreen,
+        items: tuple[SourceItem, ...],
+        pairs: tuple[tuple[int, int], ...],
+        names: dict[int, str],
+        progress: CaptureProgressScreen,
+        outcome: capmod.CaptureOutcome,
+        token: object,
+        owner: object,
+    ) -> None:
+        if not self._retire_capture(progress, token):
+            return
+        if outcome.cancelled:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                f"load: target read cancelled after {outcome.attempted}/"
+                f"{outcome.planned} request(s); nothing sent",
+                refused=True,
+            )
+            return
+        missing = outcome.planned - len(outcome.records)
+        if outcome.failures or outcome.unattempted or missing:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                f"load: could not read the targets completely: "
+                f"{len(outcome.failures)} failed, "
+                f"{len(outcome.unattempted)} unattempted, "
+                f"{missing} slot(s) missing; nothing sent",
+                refused=True,
+            )
+            return
+        if self._map_owner is not owner:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                "load: this selection is no longer the open one",
+                refused=True,
+            )
+            return
+        bodies = {
+            record.slot.number: bytes(record.body)
+            for record in outcome.records
+        }
+        plan = loadplan.plan_map(
+            items, pairs, Destination(names=names, bodies=bodies)
+        )
+        if plan.refused:
+            reasons = "; ".join(
+                f"row {step.source_index + 1}: {step.reason}"
+                for step in plan.refused
+            )
+            self._map_owner = None
+            self._say_on(
+                screen, f"load: {reasons}; nothing sent", refused=True
+            )
+            return
+        if not plan.writing:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                "load: nothing to write -- every mapped slot already holds "
+                "the identical preset; nothing sent",
+                refused=False,
+            )
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self._map_owner = None
+            self._say_on(
+                screen, f"load: {refusal}; nothing sent", refused=True
+            )
+            return
+        self.push_screen(
+            LoadFenceScreen(plan),
+            lambda fired: self._load_fired(screen, plan, fired, owner),
+        )
+
+    def _load_fired(
+        self,
+        screen: EmuLibraryScreen,
+        plan: loadplan.LoadPlan,
+        fired: bool | None,
+        owner: object,
+    ) -> None:
+        if not fired:
+            self._map_owner = None
+            self._say_on(
+                screen,
+                "load cancelled at the fence; nothing written",
+                refused=False,
+            )
+            return
+        if self._map_owner is not owner:
+            self._say_on(
+                screen,
+                "load: this selection is no longer the open one",
+                refused=True,
+            )
+            return
+        self._map_owner = None
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self._say_on(
+                screen, f"load: {refusal}; nothing sent", refused=True
+            )
+            return
+        targets = tuple(
+            presetsend.SendTarget(
+                index=step.slot,
+                body=step.item.body,
+                name=step.item.name,
+                source_label=step.item.source_label,
+                replaces=step.current_name,
+                replaces_body=step.current_body,
+            )
+            for step in plan.writing
+        )
+        self._send_confirmed(targets, True, screen)
+
+    def _send_confirmed(
+        self,
+        targets: Any,
+        confirmed: bool | None,
+        status_screen: Any = None,
+    ) -> None:
         if not confirmed:
             self._say_on(
-                self._library_screen,
+                status_screen,
                 "send cancelled; nothing sent",
                 refused=True,
             )
@@ -1170,10 +1723,10 @@ class EmorphedApp(App[None]):
         # The gate can be locked again between the prompt and the answer.
         refusal = self._gate.refuse()
         if refusal is not None:
-            self._say_on(self._library_screen, refusal, refused=True)
+            self._say_on(status_screen, refusal, refused=True)
             return
         if self._busy or not self._exchange.acquire(blocking=False):
-            self._say_on(self._library_screen, "busy", refused=True)
+            self._say_on(status_screen, "busy", refused=True)
             return
         progress = SendProgressScreen(len(targets))
         token = object()
@@ -1187,22 +1740,32 @@ class EmorphedApp(App[None]):
             self._exchange.release()
             raise
         self.call_after_refresh(
-            self._start_library_send, targets, progress, token
+            self._start_library_send, targets, progress, token, status_screen
         )
 
     def _start_library_send(
-        self, targets: Any, progress: SendProgressScreen, token: object
+        self,
+        targets: Any,
+        progress: SendProgressScreen,
+        token: object,
+        status_screen: Any = None,
     ) -> None:
         if token is not self._send_token:
             return
-        worker = self._library_send_worker(targets, progress, token)
+        worker = self._library_send_worker(
+            targets, progress, token, status_screen
+        )
         self._active_workers.add(id(worker))
         if worker.is_finished:
             self._active_workers.discard(id(worker))
 
     @work(thread=True)
     def _library_send_worker(
-        self, targets: Any, progress: SendProgressScreen, token: object
+        self,
+        targets: Any,
+        progress: SendProgressScreen,
+        token: object,
+        status_screen: Any = None,
     ) -> None:
         """**MIDI and the safety copies only.** The screen waits."""
         outcome: presetsend.SendOutcome | None = None
@@ -1229,11 +1792,19 @@ class EmorphedApp(App[None]):
                 pass
         if failure is not None:
             self.call_from_thread(
-                self._library_send_failed, progress, token, str(failure)
+                self._library_send_failed,
+                progress,
+                token,
+                str(failure),
+                status_screen,
             )
         elif outcome is not None:
             self.call_from_thread(
-                self._finish_library_send, progress, outcome, token
+                self._finish_library_send,
+                progress,
+                outcome,
+                token,
+                status_screen,
             )
 
     def _retire_send(
@@ -1250,19 +1821,22 @@ class EmorphedApp(App[None]):
         return True
 
     def _library_send_failed(
-        self, progress: SendProgressScreen, token: object, message: str
+        self,
+        progress: SendProgressScreen,
+        token: object,
+        message: str,
+        status_screen: Any = None,
     ) -> None:
         if not self._retire_send(progress, token):
             return
-        self._say_on(
-            self._library_screen, f"send failed: {message}", refused=True
-        )
+        self._say_on(status_screen, f"send failed: {message}", refused=True)
 
     def _finish_library_send(
         self,
         progress: SendProgressScreen,
         outcome: presetsend.SendOutcome,
         token: object,
+        status_screen: Any = None,
     ) -> None:
         if not self._retire_send(progress, token):
             return
@@ -1281,7 +1855,7 @@ class EmorphedApp(App[None]):
         if outcome.sent:
             sentence += f"; safety copies in {outcome.backup_dir}; z undoes"
         self._say_on(
-            self._library_screen,
+            status_screen,
             sentence,
             refused=bool(
                 outcome.failures
@@ -1294,6 +1868,269 @@ class EmorphedApp(App[None]):
     def _cancel_library_sends(self) -> None:
         for cancel in list(self._send_cancels):
             cancel.set()
+
+    # --- sending one file to the unit --------------------------------------
+
+    def action_send_file(self) -> None:
+        """``s``: send the presets in one file straight to the RAM presets.
+
+        The same fenced path as ``db-file-send``: the file is read and every
+        target planned before the confirmation, the gate is checked before
+        the picker and again before the write, each target is read and
+        safety-copied, and every write is read back. The library screen's
+        own ``s`` is its sort key, so this action is the main browser's.
+        """
+        if self._busy:
+            self.notify_status("busy", refused=True)
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(f"send refused: {refusal}", refused=True)
+            return
+        self.push_screen(
+            FilePickerScreen(self._send_start_folder()),
+            self._send_file_picked,
+        )
+
+    def _send_start_folder(self) -> str | None:
+        if self._config_path is None:
+            return None
+        try:
+            value = cfgmod.settings().load_ui_str(
+                "import_dir", self._config_path
+            )
+        except Exception:
+            return None
+        return str(value) if value else None
+
+    def _send_file_picked(self, path: str | None) -> None:
+        if not path:
+            self.notify_status("send cancelled; nothing sent")
+            return
+        # The gate can be locked while the picker is open.
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(
+                f"send refused: {refusal}; nothing sent", refused=True
+            )
+            return
+        try:
+            source = importer.read_import(path)
+        except (OSError, ValueError) as exc:
+            self.notify_status(
+                f"send refused: {literal(str(exc))}; nothing sent",
+                refused=True,
+            )
+            return
+        groups = fileload.groups(source)
+        if not groups:
+            self.notify_status(
+                "send refused: the file holds no preset records; only "
+                "presets have a write message in this build; nothing sent",
+                refused=True,
+            )
+            return
+        if len(groups) == 1 and groups[0].region_id == fileload.REGION_ID:
+            self._send_file_own_slots(path)
+            return
+        if self._config_path is not None:
+            with contextlib.suppress(OSError):
+                cfgmod.settings().save_ui_state(
+                    "import_dir",
+                    os.path.dirname(path),
+                    self._config_path,
+                )
+        if source.issues:
+            self.push_screen(
+                ConfirmScreen(
+                    self._file_send_issue_warning(source, groups),
+                    confirm="Continue",
+                    cancel="Cancel",
+                ),
+                lambda yes: self._send_file_issues_acknowledged(
+                    source, groups, yes
+                ),
+            )
+            return
+        self._offer_file_source_region_choice(source, groups)
+
+    @staticmethod
+    def _file_send_issue_warning(
+        source: importer.ImportSource,
+        groups: tuple[fileload.SourceGroup, ...],
+    ) -> str:
+        """The acknowledgement text for a mapped file send with damage.
+
+        Names the issue count and the valid records that remain, then
+        the first eight issues (location, category and detail, each
+        escaped with :func:`literal` because the detail comes from the
+        file) plus a count of any remainder -- damage is bounded for
+        the dialog, never silently hidden.
+        """
+        total = sum(group.count for group in groups)
+        lines = [
+            "The file could not be read completely: "
+            f"{len(source.issues)} reader issue(s).",
+            f"{len(source.records)} valid record(s) recovered; "
+            f"{total} valid preset record(s) can be sent.",
+            "Only the valid records are offered; the rest is not sent.",
+        ]
+        shown = source.issues[:8]
+        for issue in shown:
+            lines.append(
+                f"- {literal(issue.location)} "
+                f"({literal(issue.category)}): {literal(issue.detail)}"
+            )
+        remainder = len(source.issues) - len(shown)
+        if remainder:
+            lines.append(f"... and {remainder} more reader issue(s) not shown")
+        lines.append("Continue with the valid records only?")
+        return "\n".join(lines)
+
+    def _send_file_issues_acknowledged(
+        self,
+        source: importer.ImportSource,
+        groups: tuple[fileload.SourceGroup, ...],
+        acknowledged: bool,
+    ) -> None:
+        """After the reader-issue warning: cancel, or offer the regions.
+
+        Cancel ends the send here -- nothing is read from the unit and
+        nothing is written. Continue rechecks the gate and the busy
+        state (either can have changed while the warning was up) and
+        offers the source regions from the already-parsed ``source``;
+        the file is not read again.
+        """
+        if not acknowledged:
+            self.notify_status("send cancelled; nothing sent")
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(
+                f"send refused: {refusal}; nothing sent", refused=True
+            )
+            return
+        if self._busy:
+            self.notify_status("busy", refused=True)
+            return
+        self._offer_file_source_region_choice(source, groups)
+
+    def _offer_file_source_region_choice(
+        self,
+        source: importer.ImportSource,
+        groups: tuple[fileload.SourceGroup, ...],
+    ) -> None:
+        """Push the source-region chooser for a mapped file send."""
+        skipped = fileload.non_preset_count(source)
+        total = sum(group.count for group in groups)
+        status_message = (
+            f"{total} preset(s) from {len(groups)} source region(s)"
+            + (
+                f"; {skipped} non-preset record(s) will be skipped"
+                if skipped
+                else ""
+            )
+        )
+        self.push_screen(
+            ChoiceScreen(
+                "Send presets from which source region?",
+                choices=[group.choice_label() for group in groups],
+                current=0,
+                status_message=status_message,
+            ),
+            lambda choice: self._send_file_region_chosen(
+                source, groups, choice
+            ),
+        )
+
+    def _send_file_region_chosen(
+        self,
+        source: importer.ImportSource,
+        groups: tuple[fileload.SourceGroup, ...],
+        choice: int | None,
+    ) -> None:
+        """After the source choice: map that region's records onto P-RAM."""
+        if choice is None or not 0 <= choice < len(groups):
+            self.notify_status("send cancelled; nothing sent")
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(
+                f"send refused: {refusal}; nothing sent", refused=True
+            )
+            return
+        if self._busy:
+            self.notify_status("busy", refused=True)
+            return
+        group = groups[choice]
+        try:
+            items = fileload.items_for(source, group.region_id)
+        except ValueError as exc:
+            self.notify_status(
+                f"send refused: {literal(str(exc))}; nothing sent",
+                refused=True,
+            )
+            return
+        capacity = banks.region("P-RAM").count
+        if len(items) <= capacity:
+            initial = fileload.whole_bank_mapping(len(items))
+            self.notify_status(
+                f"load mapping open for {group.region_id}: "
+                f"{len(items)} preset(s) proposed for P-RAM slots"
+            )
+        else:
+            initial = ()
+            self.notify_status(
+                f"load mapping open for {group.region_id}: "
+                f"{len(items)} preset(s); P-RAM holds {capacity} and "
+                "you must assign the slots to write (A fills them)"
+            )
+        try:
+            self._begin_mapping(None, items, initial=initial)
+        except ValueError as exc:
+            self.notify_status(
+                f"send refused: {literal(str(exc))}; nothing sent",
+                refused=True,
+            )
+
+    def _send_file_own_slots(self, path: str) -> None:
+        from emorphed import dbcli
+
+        try:
+            plan = dbcli.plan_file_send(path)
+        except (OSError, ValueError) as exc:
+            self.notify_status(
+                f"send refused: {literal(str(exc))}; nothing sent",
+                refused=True,
+            )
+            return
+        if self._config_path is not None:
+            with contextlib.suppress(OSError):
+                cfgmod.settings().save_ui_state(
+                    "import_dir",
+                    os.path.dirname(path),
+                    self._config_path,
+                )
+        notes = ""
+        if plan.skipped:
+            notes += f"\n{plan.skipped} non-preset record(s) will be skipped."
+        if plan.source.issues:
+            notes += (
+                f"\n{len(plan.source.issues)} reader issue(s); only the "
+                "valid records are sent."
+            )
+        text = (
+            f"Send {len(plan.targets)} preset(s) from "
+            f"{literal(os.path.basename(path))} to "
+            f"{banks.region('P-RAM').label}?"
+            f"{notes}\n"
+            "Every target is read and safety-copied first; each write is "
+            "read back, and an agreed one can be undone with z."
+        )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Send", danger=True),
+            lambda yes: self._send_confirmed(plan.targets, yes, None),
+        )
 
     def action_midimap_edit(self) -> None:
         """Read the current midimap in a worker, then open the editor."""
@@ -2840,6 +3677,13 @@ class EmorphedApp(App[None]):
             ("♥", "fav"),
             ("#", "num"),
             ("name", "name"),
+            # PC is the program number only under the default Program Map;
+            # the detail line says so. LSB is the measured Bank Select (CC32)
+            # value and MSB is the controller-0 byte the sequence holds at
+            # zero (CLAUDE.md rule 5).
+            ("PC", "pc"),
+            ("LSB", "lsb"),
+            ("MSB", "msb"),
             ("index", "index"),
         ):
             slots.add_column(label, key=key)
@@ -3296,10 +4140,22 @@ class EmorphedApp(App[None]):
                     if self.view_mode == VIEW_ALL_FAVOURITES
                     else marked
                 )
+                if entry.kind == banks.Kind.MIDIMAP:
+                    # A midimap has no Program Change and no Bank Select
+                    # bank; System Exclusive is the only way to it. Blanks,
+                    # never an invented number.
+                    pc = lsb = msb = ""
+                else:
+                    pc = str(entry.program_change)
+                    lsb = str(entry.bank_select)
+                    msb = "0"
                 table.add_row(
                     "[b]♥[/b]" if entry.number in here else "",
                     f"{entry.number:03d}",
                     shown,
+                    pc,
+                    lsb,
+                    msb,
                     str(entry.index),
                     key=entry.key,
                 )
@@ -3323,9 +4179,9 @@ class EmorphedApp(App[None]):
         if entry.kind == banks.Kind.PRESET:
             bank = banks.bank_of(entry.kind, entry.index)
             how = (
-                f"Bank Select (CC32) [b]{bank}[/b] · Program Change "
-                f"[b]{entry.number}[/b] [dim](under the default "
-                f"Program Map)[/dim]"
+                f"PC [b]{entry.number}[/b] [dim](under the default "
+                f"Program Map)[/dim] · Bank Select LSB [b]{bank}[/b] · "
+                f"MSB [b]0[/b]"
             )
         elif entry.kind == banks.Kind.MIDIMAP:
             how = (
@@ -3335,9 +4191,9 @@ class EmorphedApp(App[None]):
         else:
             bank = banks.bank_select_bank(entry.bank_id)
             how = (
-                f"Bank Select (CC32) [b]{bank}[/b] · Program Change "
-                f"[b]{entry.number}[/b] [dim](under the default "
-                f"Program Map)[/dim]"
+                f"PC [b]{entry.number}[/b] [dim](under the default "
+                f"Program Map)[/dim] · Bank Select LSB [b]{bank}[/b] · "
+                f"MSB [b]0[/b]"
             )
         self.query_one("#detail", Static).update(
             f"[b]{entry.display}[/b]  {name}   [dim]index "
@@ -3912,6 +4768,8 @@ class EmorphedApp(App[None]):
         self._cancel_library_captures()
         self._cancel_library_sends()
         self._preview_cancel.set()
+        if self._preview_progress is not None:
+            self._preview_progress.cancel.set()
         # Give in-flight workers a chance to finish before the app exits;
         # main() force-closes the device if any are still running after
         # the timeout.

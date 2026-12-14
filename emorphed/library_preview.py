@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, TypeAlias, cast
 
 from emu import backup, messages, params, presetsend, preview
 
@@ -37,6 +37,9 @@ class _Gate(Protocol):
 #: ``EmuLibraryPreviewer.preview`` shadows the module name inside the class,
 #: so annotations there name the plan through this alias.
 _Plan = preview.PreviewPlan
+
+#: ``progress(phase, done, total)`` as :mod:`emu.preview` calls it.
+Progress: TypeAlias = Callable[[str, int, int], None]
 
 
 def _offsets(values: tuple[int, ...]) -> str:
@@ -67,10 +70,13 @@ class PreviewSession:
         kind: str,
         *,
         cancel: threading.Event | None = None,
+        progress: Progress | None = None,
     ) -> preview.Snapshot:
         if kind in self._snapshots:
             return self._snapshots[kind]
-        original = preview.snapshot(device, kind, cancel=cancel)
+        original = preview.snapshot(
+            device, kind, cancel=cancel, progress=progress
+        )
         try:
             if self.directory is None:
                 self.directory = presetsend.new_safety_dir(
@@ -139,9 +145,21 @@ def _audition(device: _Device, play: bool, compare: bool) -> tuple[bool, str]:
             details.append(f"loaded and verified; audition failed: {exc}")
     if compare:
         details.append(
-            "Compare Mode On: SysEx edits are heard only in the Preset menu."
+            "Compare Mode On: the unit does not report its menu; SysEx edits "
+            "are heard only while the Preset menu is enabled (manual p.26)."
         )
     return played, " ".join(details)
+
+
+#: Shown in the preview popup before the snapshot is read. The Morpheus has
+#: no documented command that reports which menu its display is showing
+#: (manual p.227's command summary has requests for data and names only), so
+#: Compare Mode is the one readable state that makes the Preset menu matter.
+COMPARE_NOTICE = (
+    "Compare Mode On: the unit does not report which menu is showing. "
+    "SysEx edits are heard only while the Preset menu is enabled "
+    "(manual p.26)."
+)
 
 
 class EmuLibraryPreviewer:
@@ -160,8 +178,15 @@ class EmuLibraryPreviewer:
         #: would leave the buffer as the preview made it.
         self._cancel = cancel
 
-    def preview(
-        self, record: bytes, kind: str, *, play: bool = False
+    def preview(  # noqa: PLR0913
+        self,
+        record: bytes,
+        kind: str,
+        *,
+        play: bool = False,
+        progress: Progress | None = None,
+        notice: Callable[[str], None] | None = None,
+        cancel: threading.Event | None = None,
     ) -> PreviewResult:
         # The shared result lives in a module that imports Textual.
         from vinsynlib.ui import library  # noqa: PLC0415
@@ -169,34 +194,52 @@ class EmuLibraryPreviewer:
         refusal = self._gate.refuse()
         if refusal is not None:
             return library.PreviewResult(library.PREVIEW_REFUSED, refusal)
+        cancel = self._cancel if cancel is None else cancel
         try:
             device = cast(_Device | None, self._device_getter())
             if device is None:
                 raise preview.PreviewError("no device")
             plan = preview.plan(record, kind)
-            self._session.snapshot_for(device, kind, cancel=self._cancel)
+            # Read Compare before the long snapshot, so the popup can say the
+            # caveat while the user can still put the unit in the Preset menu.
             compare = self._session.compare_on(device)
+            if compare and notice is not None:
+                notice(COMPARE_NOTICE)
+            self._session.snapshot_for(
+                device, kind, cancel=cancel, progress=progress
+            )
         except preview.PreviewError as exc:
             return library.PreviewResult(library.PREVIEW_REFUSED, str(exc))
         except Exception as exc:
             return library.PreviewResult(
                 library.PREVIEW_REFUSED, f"{exc}; nothing was written"
             )
-        return self._load(device, plan, play=play, compare=compare)
+        return self._load(
+            device,
+            plan,
+            play=play,
+            compare=compare,
+            progress=progress,
+            cancel=cancel,
+        )
 
-    def _load(
+    def _load(  # noqa: PLR0913
         self,
         device: _Device,
         plan: _Plan,
         *,
         play: bool,
         compare: bool,
+        progress: Progress | None = None,
+        cancel: threading.Event | None = None,
     ) -> PreviewResult:
         """Load a planned preset, then turn the read-back into a verdict."""
         from vinsynlib.ui import library  # noqa: PLC0415
 
         try:
-            result = preview.load(device, plan, cancel=self._cancel)
+            result = preview.load(
+                device, plan, cancel=cancel, progress=progress
+            )
         except Exception as exc:
             return library.PreviewResult(library.PREVIEW_FAILED, str(exc))
         if result.cancelled:

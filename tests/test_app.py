@@ -24,6 +24,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
+import library_fixtures as fx
 import pytest
 from textual.pilot import Pilot
 from textual.widgets import DataTable, Static
@@ -37,6 +38,7 @@ from emorphed.app import (
     PresetChange,
 )
 from emorphed.demo import DemoDevice, _seed_midimap
+from emorphed.loadui import LoadFenceScreen, LoadMapScreen
 from emorphed.scan import ScanScreen
 from emorphed.screens import (
     KEY_HINTS,
@@ -45,13 +47,13 @@ from emorphed.screens import (
     ReportScreen,
 )
 from emu import backup as bk
-from emu import banks, config
+from emu import banks, config, messages
 from emu import catalog as cat
 from emu import favorites as fav
 from emu import midimap as mm
 from vinsynlib.keys import LEGEND_SEPARATOR, wrap_blocks
 from vinsynlib.ui.confirm import ConfirmScreen
-from vinsynlib.ui.modals import RatingFilter
+from vinsynlib.ui.modals import ChoiceScreen, RatingFilter
 
 
 @pytest.fixture
@@ -62,6 +64,36 @@ def device() -> DemoDevice:
 @pytest.fixture
 def app(device: DemoDevice) -> EmorphedApp:
     return EmorphedApp(device, catalog=cat.empty())
+
+
+async def test_slot_rows_show_pc_lsb_msb(app: EmorphedApp) -> None:
+    """The browser's own row carries the sequence bytes it would send.
+
+    PC is only the program number under the default Program Map; the detail
+    line says so. LSB is the measured Bank Select value; MSB is the
+    controller-0 byte the sequence holds at zero. A midimap has none of the
+    three and shows blanks rather than invented numbers.
+    """
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        table = app.query_one("#slot-table", DataTable)
+        labels = [str(column.label) for column in table.columns.values()]
+        assert labels[3:6] == ["PC", "LSB", "MSB"]
+
+        row = table.get_row_at(0)
+        assert row[3:6] == ["0", "0", "0"]  # P-RAM 000
+        detail = str(app.query_one("#detail", Static).render())
+        assert "PC 0" in detail and "default Program Map" in detail
+
+        app._fill("H-RAM")
+        await pilot.pause()
+        row = table.get_row_at(0)
+        assert row[3:6] == ["0", "2", "0"]  # H-RAM 000, measured bank 2
+
+        app._fill("M-RAM")
+        await pilot.pause()
+        row = table.get_row_at(0)
+        assert row[3:6] == ["", "", ""]
 
 
 class InterleaveDemo(DemoDevice):
@@ -174,6 +206,147 @@ def _capture(app: EmorphedApp) -> list[tuple[str, bool]]:
 
     app.notify_status = capture  # type: ignore[method-assign]
     return said
+
+
+async def test_send_file_from_the_browser(
+    app: EmorphedApp,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`s` plans a file's presets, confirms, then writes through the fence."""
+    monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+    source = tmp_path / "in.syx"
+    source.write_bytes(fx.frame_for(banks.Kind.PRESET, 3, name="Imported"))
+    app._gate.toggle()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._send_file_picked(str(source))
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("y")
+        status = app.query_one("#status", Static)
+        for _ in range(400):
+            await pilot.pause()
+            if "wrote" in str(status.render()):
+                break
+        assert "wrote 1 preset(s)" in str(status.render())
+        assert list((tmp_path / "safety").iterdir())
+        assert cast(DemoDevice, app.device).read_preset(3) == list(
+            messages.from_words(fx.body_for(banks.Kind.PRESET, "Imported"))
+        )
+
+
+async def test_s_file_from_another_region_is_mapped(
+    app: EmorphedApp,
+    device: DemoDevice,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """`s` on a mixed file offers a source region, then the mapping."""
+    monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+    source = tmp_path / "mixed.syx"
+    source.write_bytes(
+        fx.frame_for(banks.Kind.PRESET, 128, name="Cobalt")
+        + fx.frame_for(banks.Kind.PRESET, 256, name="Beta")
+    )
+    rom_before = device.read_preset(128)
+    app._gate.toggle()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._send_file_picked(str(source))
+        await pilot.pause()
+        assert isinstance(app.screen, ChoiceScreen)
+        await pilot.press("enter")
+        for _ in range(400):
+            if isinstance(app.screen, LoadMapScreen):
+                break
+            await pilot.pause()
+        assert isinstance(app.screen, LoadMapScreen)
+        mapping = app.screen
+        source_table = mapping.query_one("#source-table", DataTable)
+        assert source_table.get_row_at(0)[2] == "000"
+        assert str(source_table.get_row_at(0)[3]) != "refused"
+        await pilot.press("ctrl+s")
+        for _ in range(400):
+            if isinstance(app.screen, LoadFenceScreen):
+                break
+            await pilot.pause()
+        assert isinstance(app.screen, LoadFenceScreen)
+        await pilot.press("a", "w")
+        status = app.query_one("#status", Static)
+        for _ in range(400):
+            await pilot.pause()
+            if "wrote" in str(status.render()):
+                break
+        assert "wrote 1 preset(s)" in str(status.render())
+        assert cast(DemoDevice, app.device).read_preset(0) == (
+            messages.from_words(fx.body_for(banks.Kind.PRESET, "Cobalt"))
+        )
+        assert device.read_preset(128) == rom_before
+
+
+async def test_s_file_larger_than_ram_opens_unassigned(
+    app: EmorphedApp,
+    device: DemoDevice,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A region with more records than P-RAM holds opens unassigned."""
+    monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+    card = banks.region("P-CARD")
+    frames = b"".join(
+        fx.frame_for(
+            banks.Kind.PRESET,
+            card.first + number,
+            fx.body_for(banks.Kind.PRESET, f"Card{number:03d}", seed=number),
+            name=f"Card{number:03d}",
+        )
+        for number in range(card.count)
+    )
+    frames += fx.frame_for(
+        banks.Kind.PRESET,
+        card.first,
+        fx.body_for(banks.Kind.PRESET, "CardAgain", seed=999),
+        name="CardAgain",
+    )
+    source = tmp_path / "card.syx"
+    source.write_bytes(frames)
+    app._gate.toggle()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._send_file_picked(str(source))
+        await pilot.pause()
+        assert isinstance(app.screen, ChoiceScreen)
+        await pilot.press("enter")
+        for _ in range(400):
+            if isinstance(app.screen, LoadMapScreen):
+                break
+            await pilot.pause()
+        assert isinstance(app.screen, LoadMapScreen)
+        mapping = app.screen
+        source_table = mapping.query_one("#source-table", DataTable)
+        assert source_table.get_row_at(0)[2] == "—"
+        await pilot.press("space")
+        await pilot.pause()
+        assert source_table.get_row_at(0)[2] == "000"
+        await pilot.press("ctrl+s")
+        for _ in range(400):
+            if isinstance(app.screen, LoadFenceScreen):
+                break
+            await pilot.pause()
+        assert isinstance(app.screen, LoadFenceScreen)
+        await pilot.press("a", "w")
+        status = app.query_one("#status", Static)
+        for _ in range(400):
+            await pilot.pause()
+            if "wrote" in str(status.render()):
+                break
+        assert "wrote 1 preset(s)" in str(status.render())
+        assert len(device.preset_writes) == 1
+        assert device.preset_writes[0][0] == 0
+        assert device.read_preset(0) == messages.from_words(
+            fx.body_for(banks.Kind.PRESET, "Card000", seed=0)
+        )
 
 
 async def _settle(
