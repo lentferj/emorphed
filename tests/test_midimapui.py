@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Vertical
 from textual.widgets import DataTable, Label, Static
@@ -874,7 +875,7 @@ async def test_summary_leads_with_the_named_preset() -> None:
         table = screen.query_one("#midimap-table", DataTable)
         row = table.get_row_at(table.get_row_index("ch1"))
         assert str(row[3]).startswith("003 - Invented Name")
-        assert "switches on" in str(row[3])
+        assert "/15 on" in str(row[3])
 
 
 @pytest.mark.asyncio
@@ -1103,9 +1104,82 @@ async def test_summary_sentence_text() -> None:
         row = table.get_row_at(table.get_row_index("ch1"))
         # value cell is the summary sentence: the preset leads, unnamed
         # here (no catalog plumbed in), then the vol/pan/bus/switches tail
-        assert row[3].startswith("000")
-        assert "vol 127" in row[3]
-        assert "switches on" in row[3]
+        assert str(row[3]).startswith("000")
+        assert "vol 127" in str(row[3])
+        assert "/15 on" in str(row[3])
+
+
+@pytest.mark.asyncio
+async def test_channel_summary_fields_align_without_truncating_names() -> None:
+    app = MiniApp()
+    async with app.run_test() as pilot:
+        params = _full_params()
+        params[12] = 1
+        params[32] = 2
+        params[34] = 7
+        params[35] = -8
+        params[36] = 2
+        for offset in range(17, 32):
+            params[offset] = 1
+        params[17] = 0
+
+        def name_for(_bank: int, number: int) -> str:
+            return {1: "Short", 2: "A Longer Invented Name"}.get(number, "")
+
+        screen = MidimapEditScreen(
+            MidimapEditor(gate=EditGate(armed=True)),
+            params,
+            name_for=name_for,
+        )
+        app.push_screen(screen)
+        await pilot.pause()
+        table = screen.query_one("#midimap-table", DataTable)
+        first = str(table.get_row_at(table.get_row_index("ch1"))[3])
+        second = str(table.get_row_at(table.get_row_index("ch2"))[3])
+        assert "A Longer Invented Name" in second
+        assert first.endswith("14/15 on")
+        assert second.endswith("0/15 on")
+        assert [i for i, char in enumerate(first) if char == "·"] == [
+            i for i, char in enumerate(second) if char == "·"
+        ]
+
+
+@pytest.mark.asyncio
+async def test_channel_summary_colours_only_the_name_for_enable() -> None:
+    app = MiniApp()
+    async with app.run_test() as pilot:
+        params = _full_params()
+        params[17] = 1
+        screen = MidimapEditScreen(
+            MidimapEditor(gate=EditGate(armed=True)),
+            params,
+            name_for=lambda _bank, _number: "Invented",
+        )
+        app.push_screen(screen)
+        await pilot.pause()
+        table = screen.query_one("#midimap-table", DataTable)
+        enabled = table.get_row_at(table.get_row_index("ch1"))[3]
+        disabled = table.get_row_at(table.get_row_index("ch2"))[3]
+        assert isinstance(enabled, Text) and isinstance(disabled, Text)
+        assert [
+            (span.start, span.end, span.style) for span in enabled.spans
+        ] == [(6, 14, "green")]
+        assert [
+            (span.start, span.end, span.style) for span in disabled.spans
+        ] == [(6, 14, "red")]
+        screen.result(True, "", parameter_id=37, value=1)
+        changed = table.get_row_at(table.get_row_index("ch2"))[3]
+        assert isinstance(changed, Text)
+        # Channel 2 is enabled but still has zero volume.
+        assert changed.spans[0].style == "red"
+        screen.result(True, "", parameter_id=34, value=1)
+        audible = table.get_row_at(table.get_row_index("ch2"))[3]
+        assert isinstance(audible, Text)
+        assert audible.spans[0].style == "green"
+        screen.result(True, "", parameter_id=14, value=0)
+        muted = table.get_row_at(table.get_row_index("ch1"))[3]
+        assert isinstance(muted, Text)
+        assert muted.spans[0].style == "red"
 
 
 @pytest.mark.asyncio
@@ -1364,3 +1438,60 @@ async def test_del_asks_the_app_to_reset_the_map() -> None:
 
 if __name__ == "__main__":
     pass
+
+
+@pytest.mark.asyncio
+async def test_e_toggles_channel_enable_from_the_collapsed_row() -> None:
+    app = MiniApp()
+    async with app.run_test() as pilot:
+        calls: list[tuple[int, int]] = []
+        editor = MidimapEditor(gate=EditGate(armed=True))
+        screen = MidimapEditScreen(
+            editor, _full_params(), on_edit=lambda o, v: calls.append((o, v))
+        )
+        app.push_screen(screen)
+        await pilot.pause()
+        table = screen.query_one("#midimap-table", DataTable)
+        table.move_cursor(row=screen._ordered.index("ch2"), column=3)
+        await pilot.pause()
+        # Channel 2's Ch. Enable is offset 12 + 20 + 5; no expansion needed.
+        assert "ch2" in screen._ordered
+        screen.action_toggle_channel()
+        await pilot.pause()
+        assert calls == [(37, 1)]
+        screen.action_toggle_channel()
+        await pilot.pause()
+        assert calls == [(37, 1), (37, 0)]
+
+
+@pytest.mark.asyncio
+async def test_e_refuses_a_locked_gate_and_non_channel_rows() -> None:
+    app = MiniApp()
+    async with app.run_test() as pilot:
+        calls: list[tuple[int, int]] = []
+        editor = MidimapEditor()  # locked
+        screen = MidimapEditScreen(
+            editor, _full_params(), on_edit=lambda o, v: calls.append((o, v))
+        )
+        app.push_screen(screen)
+        await pilot.pause()
+        said: list[tuple[str, bool]] = []
+        original = screen.say
+
+        def captured(message: str, *, refused: bool = False) -> None:
+            said.append((message, refused))
+            original(message, refused=refused)
+
+        screen.say = captured  # type: ignore[method-assign]
+        table = screen.query_one("#midimap-table", DataTable)
+        table.move_cursor(row=screen._ordered.index("ch1"), column=3)
+        await pilot.pause()
+        screen.action_toggle_channel()
+        await pilot.pause()
+        assert calls == []
+        assert any("write gate is locked" in msg for msg, _ in said)
+        table.move_cursor(row=screen._ordered.index("name"), column=3)
+        await pilot.pause()
+        screen.action_toggle_channel()
+        await pilot.pause()
+        assert any("no channel" in msg for msg, _ in said)

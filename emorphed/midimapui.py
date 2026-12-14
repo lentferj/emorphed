@@ -27,6 +27,8 @@ import contextlib
 from collections.abc import Callable
 from typing import Any, ClassVar
 
+from rich.cells import cell_len
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
@@ -103,6 +105,7 @@ class MidimapEditScreen(ModalScreen[None]):
         Binding("n", "next_section", "Next section"),
         Binding("p", "prev_section", "Prev section"),
         Binding("c", "toggle_all_channels", "Collapse/expand all channels"),
+        Binding("e", "toggle_channel", "Channel on/off"),
         Binding("delete", "reset", "Reset to the default midimap"),
         Binding("/", "filter", "Filter"),
     ]
@@ -293,7 +296,18 @@ class MidimapEditScreen(ModalScreen[None]):
             return f"{number:03d} - {name}"
         return f"{number:03d}"
 
-    def _display_value(self, row: Any) -> str:  # noqa: C901, PLR0911
+    def _summary_preset_width(self) -> int:
+        """Room for every channel's preset, measured in terminal cells."""
+        return max(
+            cell_len(
+                self._preset_text(
+                    self._raw_value(base + 1), self._raw_value(base)
+                )
+            )
+            for base in range(_CHANNEL_BASE, _GLOBAL_BASE, _CHANNEL_STRIDE)
+        )
+
+    def _display_value(self, row: Any) -> str | Text:  # noqa: C901, PLR0911
         if row == "name":
             if self._name_blank():
                 return "(empty)"
@@ -331,10 +345,23 @@ class MidimapEditScreen(ModalScreen[None]):
                 off = base + index
                 if _raw(off) == 1:
                     switches += 1
-            return (
-                f"{lead} · vol {volume_spell} · pan {pan_spell} · "
-                f"bus {bus_spell} · {switches} switches on"
+            padding = " " * (self._summary_preset_width() - cell_len(lead))
+            summary = Text(
+                f"{lead}{padding}"
+                f" · vol {volume_spell:>3} · pan {pan_spell:<6} · "
+                f"bus {bus_spell:<6} · {switches}/15 on"
             )
+            # Only the name is coloured; when no name is available, colour
+            # the program number so the channel state remains visible.
+            name_start = 6 if " - " in lead else 0
+            summary.stylize(
+                "green"
+                if _raw(base + 5) == 1 and _raw(base + 2) != 0
+                else "red",
+                name_start,
+                len(lead),
+            )
+            return summary
         param = self._param_of(row)
         value = self._raw_value(row)
         # A channel's Ch. Program word shows the preset it selects, the
@@ -529,11 +556,11 @@ class MidimapEditScreen(ModalScreen[None]):
             )
             yield Static("", classes="status")
             yield Static(
-                "[dim]enter value · / filter · n / p section · c channels · "
-                "x effects · h name · w gate · + / - nudge · digits type · "
-                "r re-read · s store to a location (survives a power "
-                "cycle) · del reset to the default · z / Z undo · "
-                "esc / q close[/dim]",
+                "[dim]enter value · e channel on/off · / filter · "
+                "n / p section · c channels · x effects · h name · "
+                "w gate · + / - nudge · digits type · r re-read · "
+                "s store to a location (survives a power cycle) · "
+                "del reset to the default · z / Z undo · esc / q close[/dim]",
                 classes="hints",
             )
 
@@ -641,18 +668,19 @@ class MidimapEditScreen(ModalScreen[None]):
                                 else self._spell(int(off), value)
                             )
                             table.update_cell(row_key, "value", spelled)
-                    # A collapsed channel's summary row must follow too.
+                    # A preset change can change the common field width,
+                    # so every visible channel summary must follow it.
                     if (
                         isinstance(off, int)
                         and _CHANNEL_BASE <= off < _GLOBAL_BASE
                     ):
-                        channel = (off - _CHANNEL_BASE) // _CHANNEL_STRIDE + 1
-                        with contextlib.suppress(Exception):
-                            table.update_cell(
-                                f"ch{channel}",
-                                "value",
-                                self._display_value(f"ch{channel}"),
-                            )
+                        for channel in range(1, 17):
+                            with contextlib.suppress(Exception):
+                                table.update_cell(
+                                    f"ch{channel}",
+                                    "value",
+                                    self._display_value(f"ch{channel}"),
+                                )
 
                     # Re-label the FX parameter rows when a type changes.
                     if isinstance(off, int) and off in (
@@ -987,6 +1015,64 @@ class MidimapEditScreen(ModalScreen[None]):
                     pass
                 break
         self._update_status()
+
+    @staticmethod
+    def _channel_under(row: Any) -> int | None:
+        """The channel (1-16) a row belongs to, or ``None``."""
+        if isinstance(row, str) and row.startswith("ch"):
+            try:
+                channel = int(row[2:])
+            except ValueError:
+                return None
+            return channel if 1 <= channel <= 16 else None  # noqa: PLR2004
+        if isinstance(row, int) and _CHANNEL_BASE <= row < _GLOBAL_BASE:
+            return _channel_of_offset(row)
+        return None
+
+    def action_toggle_channel(self) -> None:
+        """``e``: flip the cursor channel's ``Ch. Enable`` word.
+
+        The summary row carries the preset, volume and pan; the enable
+        switch itself is one of the twenty parameters hidden behind
+        Enter. This writes that one word without expanding the channel,
+        through the same ``on_edit`` callback (and therefore the same
+        gate, read-back and undo record) as any other parameter.
+        """
+        row = self._current_row()
+        if row is None:
+            return
+        channel = self._channel_under(row)
+        if channel is None:
+            self.say("no channel under the cursor", refused=True)
+            return
+        offset = _CHANNEL_BASE + (channel - 1) * _CHANNEL_STRIDE + 5
+        current = self._values.get(offset, 0)
+        value = 0 if current else 1
+        refusal = None
+        try:
+            refusal = self._editor.allow(offset, value)
+        except Exception:
+            refusal = None
+        if refusal is not None:
+            self.say(refusal, refused=True)
+            return
+        self._pre_edit.setdefault(offset, current)
+        self._values[offset] = value
+        if self._on_edit is not None:
+            self._on_edit(offset, value)
+        table = self.query_one("#midimap-table", DataTable)
+        with contextlib.suppress(Exception):
+            table.update_cell(
+                f"ch{channel}", "value", self._display_value(f"ch{channel}")
+            )
+        with contextlib.suppress(Exception):
+            table.update_cell(
+                str(offset), "value", self._display_value(str(offset))
+            )
+        self._update_status()
+        self.say(
+            f"channel {channel:02d}: Ch. Enable {'on' if value else 'off'}"
+        )
 
     def action_toggle_all_channels(self) -> None:
         row = self._current_row()
