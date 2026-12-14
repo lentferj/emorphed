@@ -475,3 +475,30 @@ class TestTheFenceCheck:
         outcome = presetsend.execute(device, [target], directory=str(tmp_path))
         assert outcome.sent == (4,)
         assert device.writes == [4]
+
+
+def test_progress_counts_the_safety_reads_and_copies_before_writing(
+    tmp_path: Any,
+) -> None:
+    """A long prepare sweep reports every step, not just the writes."""
+    device = _Device()
+    targets = presetsend.plan([_row(0), _row(1)])
+    seen: list[tuple[str, int, int, int]] = []
+
+    def progress(
+        index: int, done: int, total: int, *, failures: int, phase: str
+    ) -> None:
+        seen.append((phase, done, total, failures))
+
+    outcome = presetsend.execute(
+        device, targets, directory=str(tmp_path), progress=progress
+    )
+    assert outcome.sent == (0, 1)
+    assert seen == [
+        ("reading", 1, 2, 0),
+        ("reading", 2, 2, 0),
+        ("copying", 1, 2, 0),
+        ("copying", 2, 2, 0),
+        ("writing", 1, 2, 0),
+        ("writing", 2, 2, 0),
+    ]

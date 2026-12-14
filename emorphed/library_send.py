@@ -64,7 +64,10 @@ class SendProgressScreen(ModalScreen[None]):
         #: writes; it never closes a port underneath a frame.
         self.cancel = threading.Event()
         self._planned = planned
-        self._attempted = 0
+        #: One counter per phase the send runs in: the safety read, the
+        #: safety copy and the write loop. All three stay on screen, so a
+        #: finished phase does not erase the evidence it finished.
+        self._done = {"reading": 0, "copying": 0, "writing": 0}
         self._failures = 0
         self._cancelling = False
 
@@ -85,15 +88,25 @@ class SendProgressScreen(ModalScreen[None]):
         self._show()
 
     def _show(self) -> None:
-        state = "cancelling…" if self._cancelling else ""
+        state = " · cancelling…" if self._cancelling else ""
+        done = self._done
         self.query_one("#send-counts", Static).update(
-            f"{self._attempted}/{self._planned} written · "
-            f"{self._failures} failed" + (f" · {state}" if state else "")
+            f"read {done['reading']}/{self._planned} · "
+            f"safety copied {done['copying']}/{self._planned}\n"
+            f"written {done['writing']}/{self._planned} · "
+            f"{self._failures} failed{state}"
         )
 
-    def update_progress(self, attempted: int, *, failures: int = 0) -> None:
-        """The worker's main-thread report after each slot."""
-        self._attempted = attempted
+    def update_progress(
+        self,
+        attempted: int,
+        *,
+        failures: int = 0,
+        phase: str = "writing",
+    ) -> None:
+        """The worker's main-thread report after each slot's step."""
+        if phase in self._done:
+            self._done[phase] = attempted
         self._failures = failures
         self._show()
 

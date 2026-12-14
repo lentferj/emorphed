@@ -262,6 +262,43 @@ class TestTheMidimapEnvelope:
             bk.load_midimap(os.path.basename(path), directory=str(tmp_path))
 
 
+class TestTheDeviceEnvelope:
+    def test_a_bundle_round_trips_records_by_region_and_slot(
+        self, tmp_path
+    ) -> None:
+        device = DemoDevice(card=True)
+        preset = m.to_words(device.read_preset(3))
+        midimap = m.to_words(device.read_midimap(2))
+        path = tmp_path / "chosen-name.json"
+        record = bk.save_device(
+            (
+                bk.DeviceBackupItem("P-RAM", 3, "preset", preset),
+                bk.DeviceBackupItem("M-RAM", 2, "midimap", midimap),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+        )
+        assert record.kind == bk.KIND_DEVICE
+        assert record.id == path.name
+        restored = bk.device_restore_plan(str(path))
+        assert [
+            (item.region, item.number, item.kind) for item in restored
+        ] == [("P-RAM", 3, "preset"), ("M-RAM", 2, "midimap")]
+        assert list(restored[0].words) == list(device.read_preset(3))
+        assert list(restored[1].words) == list(device.read_midimap(2))
+
+    def test_a_bundle_never_overwrites_the_chosen_path(self, tmp_path) -> None:
+        device = DemoDevice()
+        path = tmp_path / "existing.json"
+        path.write_text("keep", encoding="utf-8")
+        item = bk.DeviceBackupItem(
+            "P-RAM", 0, "preset", m.to_words(device.read_preset(0))
+        )
+        with pytest.raises(FileExistsError):
+            bk.save_device((item,), device_id=device.device_id, path=str(path))
+        assert path.read_text(encoding="utf-8") == "keep"
+
+
 class TestTheCliBackupCommands:
     def test_list_needs_no_unit(self, monkeypatch, capsys, tmp_path) -> None:
         def explode(*args, **kwargs):

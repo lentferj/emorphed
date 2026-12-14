@@ -282,13 +282,17 @@ def _read_previous(
     targets: Sequence[SendTarget],
     *,
     cancel: threading.Event | None = None,
+    progress: Callable[..., None] | None = None,
 ) -> list[tuple[int, tuple[int, ...]]] | None:
     """Read every target before any write; a failure sends nothing.
 
     ``None`` means the user cancelled during the reads: nothing has been
-    sent, and the caller reports every target as unattempted.
+    sent, and the caller reports every target as unattempted. Each read
+    that answers reports ``phase="reading"`` as ``done`` grows, so a slow
+    128-slot sweep does not look stalled before its first write.
     """
     previous: list[tuple[int, tuple[int, ...]]] = []
+    total = len(targets)
     for target in targets:
         if cancel is not None and cancel.is_set():
             return None
@@ -320,6 +324,14 @@ def _read_previous(
                     "the unit than the fence showed; nothing sent"
                 )
         previous.append((target.index, tuple(words)))
+        if progress is not None:
+            progress(
+                target.index,
+                len(previous),
+                total,
+                failures=0,
+                phase="reading",
+            )
     return previous
 
 
@@ -329,14 +341,17 @@ def _write_safety_copies(
     directory: str,
     *,
     cancel: threading.Event | None = None,
+    progress: Callable[..., None] | None = None,
 ) -> bool:
     """Save one preset backup per target; a failure sends nothing.
 
     ``False`` means the user cancelled during the copies. Nothing has
     been sent; the copies already written stay, as harmless evidence.
+    Each saved copy reports ``phase="copying"``.
     """
     os.makedirs(directory, exist_ok=True)
-    for index, words in previous:
+    total = len(previous)
+    for saved, (index, words) in enumerate(previous, start=1):
         if cancel is not None and cancel.is_set():
             return False
         try:
@@ -358,6 +373,8 @@ def _write_safety_copies(
                 f"safety backup of preset {index:03d} failed; nothing sent: "
                 f"{error}"
             )
+        if progress is not None:
+            progress(index, saved, total, failures=0, phase="copying")
     return True
 
 
@@ -381,6 +398,7 @@ def _prepare(
     targets: Sequence[SendTarget],
     directory: str | None,
     cancel: threading.Event | None,
+    progress: Callable[..., None] | None = None,
 ) -> tuple[list[tuple[int, tuple[int, ...]]] | None, str, bool]:
     """Read and safety-copy every target: ``(previous, directory, cancelled)``.
 
@@ -391,11 +409,15 @@ def _prepare(
     """
     if cancel is not None and cancel.is_set():
         return None, "", True
-    previous = _read_previous(device, targets, cancel=cancel)
+    previous = _read_previous(
+        device, targets, cancel=cancel, progress=progress
+    )
     if previous is None:
         return None, "", True
     directory = directory or new_safety_dir()
-    if not _write_safety_copies(device, previous, directory, cancel=cancel):
+    if not _write_safety_copies(
+        device, previous, directory, cancel=cancel, progress=progress
+    ):
         return None, directory, True
     return previous, directory, False
 
@@ -462,7 +484,7 @@ def execute(  # noqa: C901, PLR0913 -- one branch per phase and refusal
     if not targets:
         raise PresetSendError("choose at least one preset; nothing to send")
     previous, directory, cancelled = _prepare(
-        device, targets, directory, cancel
+        device, targets, directory, cancel, progress=progress
     )
     if cancelled or previous is None:
         return _cancelled_outcome(targets, directory or None)
@@ -487,6 +509,7 @@ def execute(  # noqa: C901, PLR0913 -- one branch per phase and refusal
                 attempted,
                 len(targets),
                 failures=len(failures),
+                phase="writing",
             )
         written, failure, stop = _write_one(device, target)
         if written:

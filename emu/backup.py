@@ -8,16 +8,14 @@
 # Foundation, either version 2 of the License, or (at your option) any later
 # version.
 
-"""Preset backups: a read-only restore point for one preset.
+"""JSON backups: read-only restore points for stored device records.
 
-``restore`` is not offered because there is no restore command; the one
-write path (midimap parameters + store) keeps its own backup and
-read-back (see ``CLAUDE.md``, "Writing is fenced"). What this module does
-is the honest half of a backup that a read-only browser can do: capture a
-preset's own bytes from the unit, write them into the family's JSON
-envelope, and read them back. When **preset** writes arrive, the other half --
-sending those bytes back -- can be added on top of this without changing
-the format.
+``restore_plan`` is the other half: it reads one of these envelopes back
+into the words a preset send or a midimap store would write, refusing a
+file of the wrong kind or width. ``device_restore_plan`` expands a
+multi-record device envelope into individually addressable records. The
+fenced writes themselves stay in :mod:`emu.presetsend` and the application's
+midimap store; this module still never talks to MIDI.
 
 It is a thin binding of :mod:`vinsynlib.backup`, the family's device-
 agnostic envelope, rather than a copy of it. The library owns the on-disk
@@ -30,9 +28,10 @@ know:
 * the application's name, so the default directory is emorphed's per-
   platform data directory and **not** the checkout a ``git clean``
   empties;
-* the block: one preset's own data bytes, as :func:`emu.messages.to_words`
-  would send them. The bytes come from the unit, never from a re-
-  description of the preset, so what is stored is what the instrument
+* the blocks: a preset or midimap's own data bytes, as
+  :func:`emu.messages.to_words` would send them. Device bundles key each
+  block by region and local slot. The bytes come from the unit, never from
+  a re-description of the record, so what is stored is what the instrument
   holds.
 
 **Nothing here talks to MIDI.** It serialises a preset it is handed and
@@ -43,11 +42,13 @@ and nothing else does.
 
 from __future__ import annotations
 
+import contextlib
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from emu import favorites
+from emu import banks, favorites, records
 from emu import messages as m
 from vinsynlib import backup as _backup
 from vinsynlib.backup import FORMAT
@@ -58,13 +59,20 @@ __all__ = [
     "BLOCK_MIDIMAP",
     "FORMAT",
     "KIND",
+    "KIND_DEVICE",
     "KIND_MIDIMAP",
     "Backup",
+    "DeviceBackupItem",
+    "DeviceRestoreRecord",
     "MidimapBytes",
+    "RestorePlan",
     "default_dir",
+    "device_restore_plan",
     "list_backups",
     "load",
     "load_midimap",
+    "restore_plan",
+    "save_device",
     "save_midimap",
     "save_preset",
 ]
@@ -88,6 +96,52 @@ BLOCK = "preset"
 #: The kind and block for a midimap backup.
 KIND_MIDIMAP = "midimap"
 BLOCK_MIDIMAP = "midimap"
+
+#: A device backup is a bundle of stored records. Each block key carries its
+#: region and region-local number, so one file can still restore one slot.
+KIND_DEVICE = "device"
+
+
+#: The words a whole midimap holds (``emu.midimap``'s map width).
+MIDIMAP_WORDS = 360
+
+
+@dataclass(frozen=True)
+class RestorePlan:
+    """One backup file resolved to what a restore would write.
+
+    ``words`` are the unit's own fourteen-bit words, ready for a preset
+    send or a midimap store; nothing here talks to MIDI. ``slot`` is the
+    envelope's slot string, which is the SysEx index for a preset backup
+    and the midimap location for a midimap backup.
+    """
+
+    path: str
+    kind: str
+    slot: str
+    name: str
+    words: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class DeviceBackupItem:
+    """One stored record to place in a device-backup bundle."""
+
+    region: str
+    number: int
+    kind: str
+    body: bytes
+
+
+@dataclass(frozen=True)
+class DeviceRestoreRecord:
+    """One record recovered from a device-backup bundle."""
+
+    region: str
+    number: int
+    kind: str
+    name: str
+    words: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -291,6 +345,61 @@ def save_midimap(  # noqa: PLR0913
     return _record(_backup.load(path), os.path.basename(path))
 
 
+def _device_block_key(region: str, number: int) -> str:
+    return f"{region}:{number:03d}"
+
+
+def save_device(
+    items: Sequence[DeviceBackupItem],
+    *,
+    device_id: int | str,
+    path: str,
+    source: str = "emorphed (device backup)",
+) -> Backup:
+    """Save several stored records in one JSON envelope.
+
+    The requested path is honoured and is never overwritten. The envelope
+    remains in the family's JSON format; each block key preserves the
+    region-local slot needed for a later single-record restore.
+    """
+    if not items:
+        raise ValueError("a device backup needs at least one stored record")
+    target = os.path.abspath(os.fspath(path))
+    if os.path.exists(target):
+        raise FileExistsError(target)
+    blocks: dict[str, bytes] = {}
+    for item in items:
+        region = banks.region(item.region)
+        if item.kind != region.kind:
+            raise ValueError(
+                f"{item.region} is {region.kind}, not {item.kind}"
+            )
+        if not 0 <= item.number < region.count:
+            raise ValueError(f"{item.region} has no local slot {item.number}")
+        body = records.validate_body(bytes(item.body), item.kind)
+        key = _device_block_key(item.region, item.number)
+        if key in blocks:
+            raise ValueError(f"duplicate device-backup slot {key}")
+        blocks[key] = body
+    directory = os.path.dirname(target) or os.curdir
+    generated = _backup.save(
+        directory,
+        kind=KIND_DEVICE,
+        slot="multiple",
+        name="device backup",
+        device_id=str(device_id),
+        source=source,
+        blocks=blocks,
+    )
+    try:
+        os.replace(generated, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(generated)
+        raise
+    return _record(_backup.load(target), os.path.basename(target))
+
+
 def list_backups(directory: str | None = None) -> list[Backup]:
     """Every backup in a directory, newest first.
 
@@ -379,6 +488,87 @@ def load(
     if record.kind == KIND_MIDIMAP:
         return MidimapBytes(frame)
     return PresetBytes(frame)
+
+
+def restore_plan(ident: str, *, directory: str | None = None) -> RestorePlan:
+    """Read one of this application's own backup files for restoring.
+
+    Accepts a preset or midimap envelope. Refuses a file of another kind, a
+    missing block, and a block whose width is not the one that kind needs,
+    so a restore cannot send a truncated body to the unit. Nothing here
+    touches the unit; the caller owns the fence.
+    """
+    path = _resolve(ident, directory)
+    record = _backup.load(path)
+    if record.kind not in (KIND, KIND_MIDIMAP):
+        raise ValueError(
+            f"{os.path.basename(path)} holds {record.kind!r}, not a preset "
+            "or midimap backup"
+        )
+    block = BLOCK_MIDIMAP if record.kind == KIND_MIDIMAP else BLOCK
+    frame = record.blocks.get(block)
+    if not frame:
+        raise ValueError(f"{os.path.basename(path)} carries no {block} block")
+    words = tuple(m.from_words(frame))
+    expected = MIDIMAP_WORDS if record.kind == KIND_MIDIMAP else m.PRESET_WORDS
+    if len(words) != expected:
+        raise ValueError(
+            f"{os.path.basename(path)} holds {len(words)} words, not "
+            f"{expected} for a {record.kind} backup"
+        )
+    return RestorePlan(
+        path=path,
+        kind=record.kind,
+        slot=str(record.slot or ""),
+        name=str(record.name or ""),
+        words=words,
+    )
+
+
+def device_restore_plan(
+    ident: str, *, directory: str | None = None
+) -> tuple[DeviceRestoreRecord, ...]:
+    """Read every addressed record in a device-backup envelope.
+
+    The result is deliberately one record per stored slot. The application can
+    therefore offer a single-slot restore while retaining one-file backups.
+    """
+    path = _resolve(ident, directory)
+    record = _backup.load(path)
+    if record.kind != KIND_DEVICE:
+        raise ValueError(
+            f"{os.path.basename(path)} holds {record.kind!r}, not a device "
+            "backup"
+        )
+    out: list[DeviceRestoreRecord] = []
+    for key, frame in record.blocks.items():
+        try:
+            region_id, raw_number = key.rsplit(":", 1)
+            region = banks.region(region_id)
+            number = int(raw_number)
+        except (LookupError, ValueError) as exc:
+            raise ValueError(
+                f"{os.path.basename(path)} has an invalid device slot {key!r}"
+            ) from exc
+        if not 0 <= number < region.count:
+            raise ValueError(
+                f"{os.path.basename(path)} has an invalid device slot {key!r}"
+            )
+        words = tuple(m.from_words(frame))
+        records.validate_body(m.to_words(words), region.kind)
+        name = m.decode_name(words[: m.NAME_CHARS]).rstrip()
+        out.append(
+            DeviceRestoreRecord(
+                region=region_id,
+                number=number,
+                kind=region.kind,
+                name=name,
+                words=words,
+            )
+        )
+    if not out:
+        raise ValueError(f"{os.path.basename(path)} carries no device records")
+    return tuple(out)
 
 
 def load_midimap(ident: str, *, directory: str | None = None) -> MidimapBytes:
