@@ -253,7 +253,10 @@ tags, notes, search, device info. Morpheus-specific:
   the main browser reads a file and sends it to P-RAM: when its presets
   come from ROM or the card it offers a **source region** first and then
   this same load mapping, and only assigned rows are written; CLI
-  `db-file-send` keeps own-slot placement. `l`
+  `db-file-send` keeps own-slot placement. `N` initialises the P-RAM slot
+  under the cursor from the unit's own default preset (P-ROM 127), and
+  `ctrl+n` does all 128 P-RAM slots: gate, confirmation, safety copy,
+  read-back and `z` undo as for a send; non-P-RAM banks are refused. `l`
   previews a preset in the unit's edit buffer and reads it back behind a
   progress dialog (the name is written last, so the LCD marks the load), and
   `p` toggles auto-play to audition a verified load. `a` (auto-preview) stays
@@ -312,7 +315,7 @@ tags, notes, search, device info. Morpheus-specific:
   `text · 12 chars`. A filter (`/`) ignores the collapse and searches every
   parameter.
 
-A channel's selected preset is shown by name (`003 - Pad:BallHyvs`); `+`/`-` on a collapsed channel summary steps the preset, rolling into the next bank at a boundary (bank 1/preset 127 + → bank 2/preset 0); and `Enter` on the channel's Ch. Program or Ch. Bank cell opens a favourite-aware preset picker that sets both cells.
+A channel's selected preset is shown by name (`003 - Pad:BallHyvs`); `+`/`-` on a collapsed channel summary steps the preset, rolling into the next bank at a boundary (bank 1/preset 127 + → bank 2/preset 0); `e` toggles that channel's `Ch. Enable` straight from the summary row, without expanding it or opening a picker; and `Enter` on the channel's Ch. Program or Ch. Bank cell opens a favourite-aware preset picker that sets both cells.
 
   `s` is the **store** -- sending the whole map to a location -- and is
   **arm-then-fire**: it opens a **browser of the midimaps** -- RAM 0-15 and
@@ -359,7 +362,8 @@ A channel's selected preset is shown by name (`003 - Pad:BallHyvs`); `+`/`-` on 
 Keys (full set): arrows move (never sends anything); tab switches pane; `⏎`
 select on the unit (presets and hyperpresets; a midimap is made current
 over SysEx, behind a confirmation); `r` read names; `s` send a file to
-the RAM presets; `m` midimap edit; `w` write gate; `/` search; `[`/`]`/`c`
+ the RAM presets; `B` device backup (choose RAM/card regions and a single or
+ per-region JSON file); `m` midimap edit; `w` write gate; `/` search; `[`/`]`/`c`
 channel; `d` device ID; `f` favourite; `v` favourites view; `t`/`n`
 tags/note; `*` rating; `V` rating filter; `z`/`Z` undo; `k` kind view; `L`
 sysex library (`l` preview, `p` auto-play); `S` scan; `i` device info; `?`
@@ -413,11 +417,24 @@ touch the user's library. Details and the supported file formats are in
 `morphcli backup save REGION` reads a whole RAM region (128 preset requests,
 paced by `PRESET_GAP`) into a backup envelope, behind `--yes` because it
 reads from the unit. `morphcli backup list` shows them newest-first; corrupt
-files are listed with `error`. There is deliberately **no `backup restore`
-command**: the way presets go back is the send (`db-send` / `i`, or
-`db-file-send` for a file), which writes one body per row to RAM behind a
-gate, a safety copy and a read-back. `load` exists in `emu/backup.py`, so a whole-bank restore from an
-envelope is possible future work; today the library send is the path.
+files are listed with `error`. There is deliberately **no CLI
+`backup restore`**: the way presets go back is the send (`db-send` / `i`,
+or `db-file-send` for a file), which writes one body per row to RAM behind
+a gate, a safety copy and a read-back. The browser's `s` also accepts one
+of emorphed's own `.json` backup envelopes: a preset envelope goes through
+the same send, and a midimap envelope is stored to its recorded M-RAM
+location behind the gate, a fresh safety copy of the target and a
+read-back; `z` undoes either. A whole-bank restore from an envelope is not
+offered.
+
+The TUI's `B` device backup reads any checked combination of RAM and card
+presets, hyperpresets and midimaps. It can write one JSON device envelope or
+one envelope per selected region, using the chosen directory and base name.
+Pressing `s` on a device envelope opens its records so one P-RAM preset or
+M-RAM midimap can be restored through the normal safety-copy and read-back
+fence. Card presets and midimaps are source data and are mapped to matching
+RAM slots; the card itself is never written. Hyperpreset records remain
+read-only because this build has no hyperpreset write path.
 
 ## The bench, real hardware
 

@@ -27,7 +27,7 @@ from typing import Any, cast
 import library_fixtures as fx
 import pytest
 from textual.pilot import Pilot
-from textual.widgets import DataTable, Static
+from textual.widgets import Checkbox, DataTable, Static
 from textual.worker import WorkerFailed
 
 from emorphed.app import (
@@ -35,6 +35,7 @@ from emorphed.app import (
     VIEW_ALL_FAVOURITES,
     VIEW_BANK_FAVOURITES,
     EmorphedApp,
+    MidimapChange,
     PresetChange,
 )
 from emorphed.demo import DemoDevice, _seed_midimap
@@ -42,9 +43,12 @@ from emorphed.loadui import LoadFenceScreen, LoadMapScreen
 from emorphed.scan import ScanScreen
 from emorphed.screens import (
     KEY_HINTS,
+    DeviceBackupScreen,
     KeyHints,
     MidimapPickerScreen,
+    MultiSelectScreen,
     ReportScreen,
+    StartupProgressScreen,
 )
 from emu import backup as bk
 from emu import banks, config, messages
@@ -1809,7 +1813,8 @@ class TestTheFooterFitsItsText:
     Since vinsynlib 0.4.4 that first block is capped at ``MAX_LINES``, which
     bounds the damage but does not make it the right height: at a settled
     hundred-column width the legend needs four lines, at a hundred and
-    twenty three, and the footer keeps whatever the first render gave it.
+    twenty three, at eighty five, and the footer keeps whatever the first
+    render gave it.
     So these tests assert the settled height *is* the wrapped height, not
     merely that it is small -- the cap alone would satisfy "small".
     """
@@ -1884,12 +1889,13 @@ class TestTheFooterFitsItsText:
 
 
 class TestTheLegendCap:
-    """The family caps the legend; emorphed chooses four lines.
+    """The family caps the legend; emorphed chooses five lines.
 
     The default of two is right for the canonical list, but emorphed's is
-    longer: at a hundred columns it needs four, and a two-line cap would
-    hide `z` undo, `w` write gate, `q` quit and `?` help -- the last two
-    being the key that lists the rest and the key that leaves.
+    longer: with `s send file`, `N init slot` and `ctrl+n init bank` it
+    needs four lines at a hundred columns and five at eighty, and a lower
+    cap would hide `z` undo, `w` write gate, `q` quit and `?` help -- the
+    last two being the key that lists the rest and the key that leaves.
     """
 
     @staticmethod
@@ -1910,8 +1916,8 @@ class TestTheLegendCap:
             if time.monotonic() - start >= 5.0:
                 raise AssertionError(f"legend stuck at {shown!r}")
 
-    def test_the_cap_is_four_lines(self) -> None:
-        assert KeyHints.MAX_LINES == 4
+    def test_the_cap_is_five_lines(self) -> None:
+        assert KeyHints.MAX_LINES == 5
 
     async def test_a_hundred_columns_shows_the_whole_legend(self) -> None:
         app = EmorphedApp(DemoDevice())
@@ -1924,7 +1930,8 @@ class TestTheLegendCap:
             shown = await self._wait_for_legend(
                 pilot, hints, lambda text: text == expected
             )
-            assert len(shown.split("\n")) == KeyHints.MAX_LINES
+            assert len(shown.split("\n")) == len(expected.split("\n"))
+            assert len(shown.split("\n")) <= KeyHints.MAX_LINES
             assert KeyHints.MORE not in shown
             for block in KEY_HINTS:
                 assert block in shown
@@ -2264,6 +2271,24 @@ class TestMidimapStoreUndo:
             assert len(app._changes) == 1
 
 
+class _GatedNamesDemo(DemoDevice):
+    """A demo whose name lists wait until the test lets them answer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.calls: list[str] = []
+
+    def names(
+        self, kind: str = banks.Kind.PRESET, *, timeout: float | None = None
+    ) -> list[str]:
+        self.calls.append(kind)
+        self.started.set()
+        self.release.wait(5)
+        return super().names(kind, timeout=timeout)
+
+
 class TestStartupCatalogVerification:
     """The catalog is a cache: it paints the window, then is re-read."""
 
@@ -2305,6 +2330,27 @@ class TestStartupCatalogVerification:
             await _settle(app, pilot)
             await pilot.pause()
         assert app.catalog.live_count == 0
+
+    async def test_the_check_shows_progress_and_stops_when_cancelled(
+        self,
+    ) -> None:
+        device = _GatedNamesDemo()
+        catalog = cat.Catalog([cat.Entry("P-ROM", 0, "Printed")])
+        app = EmorphedApp(
+            device, catalog=catalog, verify_catalog_at_startup=True
+        )
+        async with app.run_test() as pilot:
+            await asyncio.sleep(0.6)
+            await pilot.pause()
+            assert isinstance(app.screen, StartupProgressScreen)
+            await pilot.press("escape")
+            device.release.set()
+            await _settle(app, pilot)
+            await pilot.pause()
+            assert not isinstance(app.screen, StartupProgressScreen)
+            status = app.query_one("#status", Static)
+            assert "name check stopped" in str(status.render())
+        assert device.calls == [banks.Kind.PRESET]
 
 
 class TestShutdownWaitsForWorkers:
@@ -2442,3 +2488,344 @@ class TestBackupFenceT10:
             await _settle(app, pilot)
             await pilot.pause()
             assert app._midimap_backed_up is False
+
+
+async def test_a_send_refreshes_the_browser_name_without_r(
+    app: EmorphedApp,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A verified write shows its name at once; undo puts the old one back."""
+    monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+    source = tmp_path / "in.syx"
+    source.write_bytes(fx.frame_for(banks.Kind.PRESET, 3, name="Cobalt"))
+    app._gate.toggle()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._fill("P-RAM")
+        await pilot.pause()
+        table = app.query_one("#slot-table", DataTable)
+        assert "Cobalt" not in str(table.get_row_at(3)[2])
+        app._send_file_picked(str(source))
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("y")
+        status = app.query_one("#status", Static)
+        for _ in range(400):
+            await pilot.pause()
+            if "wrote 1 preset(s)" in str(status.render()):
+                break
+        assert "wrote 1 preset(s)" in str(status.render())
+        assert "Cobalt" in str(table.get_row_at(3)[2])
+        await pilot.press("z")
+        for _ in range(400):
+            await pilot.pause()
+            if "undid 1 preset" in str(status.render()):
+                break
+        assert "undid 1 preset" in str(status.render())
+        assert "Cobalt" not in str(table.get_row_at(3)[2])
+
+
+class TestInitFromDefault:
+    """`N` and ctrl+n copy the unit's own default preset to P-RAM."""
+
+    def _cursor_row(self, app: EmorphedApp, number: int) -> int:
+        return next(
+            index
+            for index, entry in enumerate(app._current)
+            if entry.bank_id == "P-RAM" and entry.number == number
+        )
+
+    async def test_init_slot_copies_the_rom_default_and_is_undoable(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        default_words = device.read_preset(255)
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._fill("P-RAM")
+            table = app.query_one("#slot-table", DataTable)
+            table.move_cursor(row=self._cursor_row(app, 5))
+            await pilot.pause()
+            app.action_init_slot()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "wrote 1 preset(s)" in str(status.render()):
+                    break
+            assert "wrote 1 preset(s)" in str(status.render())
+            assert device.read_preset(5) == default_words
+            assert device.read_preset(255) == default_words
+            assert any(isinstance(c, PresetChange) for c in app._changes)
+
+    async def test_init_refuses_a_locked_gate(self, app: EmorphedApp) -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._fill("P-RAM")
+            app.query_one("#slot-table", DataTable).move_cursor(
+                row=self._cursor_row(app, 0)
+            )
+            await pilot.pause()
+            app.action_init_slot()
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmScreen)
+            status = app.query_one("#status", Static)
+            assert "init refused" in str(status.render())
+
+    async def test_init_bank_refuses_a_non_p_ram_bank(
+        self, app: EmorphedApp
+    ) -> None:
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._fill("H-RAM")
+            await pilot.pause()
+            app.action_init_bank()
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmScreen)
+            status = app.query_one("#status", Static)
+            assert "init bank refused" in str(status.render())
+
+    async def test_init_bank_writes_every_p_ram_slot(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        default_words = device.read_preset(255)
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._fill("P-RAM")
+            await pilot.pause()
+            app.action_init_bank()
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(2000):
+                await pilot.pause()
+                if "wrote 128 preset(s)" in str(status.render()):
+                    break
+            assert "wrote 128 preset(s)" in str(status.render())
+            assert device.read_preset(0) == default_words
+            assert device.read_preset(127) == default_words
+
+
+class TestDeviceBackup:
+    async def test_B_saves_the_checked_regions_as_a_restoreable_bundle(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr("emu.capture.PRESET_GAP", 0.0)
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        app = EmorphedApp(DemoDevice(card=True), demo=True)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause()
+            app.action_device_backup()
+            await pilot.pause()
+            assert isinstance(app.screen, DeviceBackupScreen)
+            for region in ("H-RAM", "P-CARD", "H-CARD", "M-CARD"):
+                checkbox = app.screen.query_one(
+                    f"#device-backup-{region}", Checkbox
+                )
+                checkbox.value = False
+            await pilot.press("enter")
+            status = app.query_one("#status", Static)
+            for _ in range(600):
+                await pilot.pause()
+                if "device backup saved" in str(status.render()):
+                    break
+            assert "device backup saved 144 record(s)" in str(status.render())
+        paths = list(tmp_path.glob("*.json"))
+        assert [path.name for path in paths] == ["device-backup.json"]
+        restored = bk.device_restore_plan(str(paths[0]))
+        assert len(restored) == 144
+        assert {item.region for item in restored} == {"P-RAM", "M-RAM"}
+
+
+class TestRestoreFromBackup:
+    """`s` also restores emorphed's own backup envelopes."""
+
+    def _midimap_words(self, name: str) -> list[int]:
+        words = list(messages.encode_name(name))
+        words.extend((i * 17 + 3) & 0x3FFF for i in range(360 - len(words)))
+        return words
+
+    async def test_s_restores_a_midimap_backup(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        words = self._midimap_words("Restored Map")
+        record = bk.save_midimap(
+            words,
+            device_id=device.device_id,
+            slot=5,
+            directory=str(tmp_path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(tmp_path / record.id))
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "restored M05" in str(status.render()):
+                    break
+            assert "restored M05" in str(status.render())
+            assert device.read_midimap(5) == words
+            # The restore point taken before the write is a second file.
+            assert len(list(tmp_path.glob("midimap_*.json"))) >= 2
+            assert any(isinstance(c, MidimapChange) for c in app._changes)
+
+    async def test_s_restores_a_preset_backup(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.PRESET, "Restored Preset")
+        words = messages.from_words(body)
+        record = bk.save_preset(
+            words,
+            device_id=device.device_id,
+            slot=3,
+            directory=str(tmp_path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(tmp_path / record.id))
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "wrote 1 preset(s)" in str(status.render()):
+                    break
+            assert "wrote 1 preset(s)" in str(status.render())
+            assert device.read_preset(3) == words
+
+    async def test_s_restores_one_preset_from_a_device_bundle(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.PRESET, "Bundled Preset")
+        path = tmp_path / "device.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("P-RAM", 4, banks.Kind.PRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "wrote 1 preset(s)" in str(status.render()):
+                    break
+            assert "wrote 1 preset(s)" in str(status.render())
+            assert device.read_preset(4) == messages.from_words(body)
+
+    async def test_s_restores_multiple_presets_from_a_device_bundle(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        first = fx.body_for(banks.Kind.PRESET, "First bundled preset")
+        second = fx.body_for(banks.Kind.PRESET, "Second bundled preset")
+        path = tmp_path / "device-many.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem("P-RAM", 4, banks.Kind.PRESET, first),
+                bk.DeviceBackupItem("P-RAM", 5, banks.Kind.PRESET, second),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "wrote 2 preset(s)" in str(status.render()):
+                    break
+            assert "wrote 2 preset(s)" in str(status.render())
+            assert device.read_preset(4) == messages.from_words(first)
+            assert device.read_preset(5) == messages.from_words(second)
+
+    async def test_a_card_midimap_backup_is_refused(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        record = bk.save_midimap(
+            self._midimap_words("Card Map"),
+            device_id=device.device_id,
+            slot=20,
+            directory=str(tmp_path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(tmp_path / record.id))
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmScreen)
+            status = app.query_one("#status", Static)
+            assert "card midimaps are not writable" in str(status.render())

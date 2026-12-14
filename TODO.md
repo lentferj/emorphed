@@ -957,6 +957,15 @@ Open, needing a human with a unit:
 - **L4 — the mapping UI.** The two-pane screen (`space`, `enter`, typed
   number, `A`, `u`, `ctrl+s`) and the fence (`a`/`w`) are exercised by the
   synthetic screen tests; no human has used them against a unit.
+- **L7 — restoring a backup envelope is synthetic.** `s` on emorphed's own
+  `.json` restores a preset through the send and a midimap through the
+  store, with a fresh safety copy and read-back. Neither the midimap store
+  nor the preset send has been exercised from a backup file on a unit.
+- **L6 — init slot / bank is synthetic.** `N` and `ctrl+n` copy the unit's
+  own P-ROM 127 default preset into one P-RAM slot or all 128 behind the
+  send fence. Neither the ROM read nor the whole-bank write has run against
+  a unit; the default preset's location is transcribed from manual p.139 and
+  p.162 (TODO item 14's bench list now includes it).
 - **L5 — the unassigned rows.** The mapping opens for any visible
   selection; only assigned rows are written, and `A` fills the free slots
   in order. A real library with more rows than slots should confirm that

@@ -46,8 +46,9 @@ from emorphed.text import literal
 
 __all__ = ["FilePickerScreen"]
 
-#: Suffixes worth showing first, in the order the library understands them.
-PRIORITY_SUFFIXES = (".syx", ".sysex", ".sqs", ".mid", ".midi")
+#: Suffixes worth showing first, in the order the tool understands them.
+#: ``.json`` is emorphed's own backup envelope, which ``s`` restores.
+PRIORITY_SUFFIXES = (".syx", ".sysex", ".sqs", ".mid", ".midi", ".json")
 
 #: The row that goes one directory up, written as a name no real entry has.
 PARENT_ROW = ".."

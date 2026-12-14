@@ -123,6 +123,27 @@ fenced the way the midimap store is:
 The CLI `db-send` writes the rows the library holds, one body at a time;
 there is no whole-bank restore and no preset export.
 
+The browser's `s` also accepts emorphed's own `.json` backup envelopes
+from the backup directory. A **preset** envelope is sent to the P-RAM slot
+its header records, through the same per-target read, safety copy,
+read-back and `z` undo as any other preset send; a slot outside P-RAM is
+refused. A **midimap** envelope is stored to the M-RAM location its header
+records: the gate is required, the confirmation names the map and what is
+erased, the target is read and safety-copied first, and the store is read
+back before it is reported; `z` undoes it. Card midimaps (16-31) are
+refused, and a truncated or foreign JSON file is refused before anything
+is sent. There is still no CLI `backup restore`.
+
+`N` in the main browser initialises the P-RAM slot under the cursor from the
+unit's own default preset, and `ctrl+n` initialises all 128 P-RAM presets.
+The default is read from P-ROM 127 (manual p.139 `-defPreset-`, listed at
+127 on p.162); its bytes are never embedded here. The gate is required, the
+confirmation names the target and the overwrite, every target is read and
+safety-copied first, each write is read back, and an agreed write leaves a
+`PresetChange` for `z`. Other banks and kinds are refused: only `P-RAM` has
+a preset write message in this build. The path is synthetic until a bench
+runs it.
+
 `db-file-send FILE` is the same send without the library step: it reads a
 `.syx`, `.sqs` or `.mid`, keeps the preset records (naming how many other
 records it skipped), and plans each one at the slot the file gave it. A

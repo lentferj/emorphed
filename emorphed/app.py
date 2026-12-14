@@ -76,12 +76,17 @@ from emorphed.picker import FilePickerScreen
 from emorphed.scan import SCAN_OFFER, ScanOfferScreen, ScanScreen
 from emorphed.screens import (
     KEY_HINTS,
+    DeviceBackupRequest,
+    DeviceBackupScreen,
     KeyHints,
     MidimapPickerScreen,
+    MultiSelectResult,
+    MultiSelectScreen,
     PresetPickerScreen,
     PreviewProgressScreen,
     PromptScreen,
     ReportScreen,
+    StartupProgressScreen,
 )
 from emorphed.syxdblib import (
     SlotNote,
@@ -91,7 +96,7 @@ from emorphed.syxdblib import (
 from emorphed.syxdbui import EmuLibraryScreen
 from emorphed.text import literal
 from emu import backup as bkmod
-from emu import banks, fileload, importer, loadplan, presetsend
+from emu import banks, fileload, importer, loadplan, presetsend, records
 from emu import capture as capmod
 from emu import catalog as cat
 from emu import config as cfgmod
@@ -123,6 +128,20 @@ VIEW_ALL = "all"
 VIEW_BANK_FAVOURITES = "bank-favourites"
 VIEW_ALL_FAVOURITES = "all-favourites"
 VIEW_CYCLE = (VIEW_ALL, VIEW_BANK_FAVOURITES, VIEW_ALL_FAVOURITES)
+#: The unit's own default preset: factory location 127 in ROM, the
+#: manual's ``-defPreset-`` (p.139 "Starting from Scratch"; listed as 127
+#: on p.162). Its words are read from the unit, never embedded here.
+DEFAULT_PRESET_INDEX = banks.region("P-ROM").first + 127
+
+DEVICE_BACKUP_REGIONS: tuple[tuple[str, str], ...] = (
+    ("P-RAM", "RAM presets (128)"),
+    ("H-RAM", "RAM hyperpresets (128)"),
+    ("M-RAM", "RAM midimaps (16)"),
+    ("P-CARD", "Card presets (128)"),
+    ("H-CARD", "Card hyperpresets (128)"),
+    ("M-CARD", "Card midimaps (16)"),
+)
+
 VIEW_LABELS = {
     VIEW_ALL: "all slots",
     VIEW_BANK_FAVOURITES: "favourites in this bank",
@@ -308,7 +327,10 @@ class EmorphedApp(App[None]):
         # own row selection, so it arrives as RowSelected instead.
         Binding("r", "read_names", "Read names"),
         Binding("S", "scan_device", "Scan device"),
+        Binding("B", "device_backup", "Device backup"),
         Binding("s", "send_file", "Send file"),
+        Binding("N", "init_slot", "Init slot"),
+        Binding("ctrl+n", "init_bank", "Init bank"),
         Binding("left_square_bracket", "channel_down", "Channel -"),
         Binding("right_square_bracket", "channel_up", "Channel +"),
         Binding("c", "pick_channel", "Set channel"),
@@ -406,6 +428,10 @@ class EmorphedApp(App[None]):
         #: The modal a running preview is showing, so quit can cancel it and
         #: the finishing worker can pop exactly that screen.
         self._preview_progress: PreviewProgressScreen | None = None
+        #: The startup name check in flight, and the token its screen
+        #: belongs to; it owns the exchange until it retires.
+        self._startup_progress: StartupProgressScreen | None = None
+        self._startup_token: object | None = None
         #: Set at quit when the preview buffer could not be restored;
         #: ``main`` prints it once the terminal is handed back.
         self._quit_notice: str | None = None
@@ -416,6 +442,8 @@ class EmorphedApp(App[None]):
         self._favorites_explicit = favorites_explicit
         self._library_token: object | None = None
         self._capture_cancels: set[threading.Event] = set()
+        #: The device-backup capture in flight, if any.
+        self._device_backup_token: object | None = None
         #: The same shape for a library send: one token for the run in
         #: flight, one cancellation event per progress modal.
         self._send_token: object | None = None
@@ -1196,6 +1224,258 @@ class EmorphedApp(App[None]):
         for cancel in list(self._capture_cancels):
             cancel.set()
 
+    # --- complete device backup ---------------------------------------------
+
+    def action_device_backup(self) -> None:
+        """``B``: choose stored RAM/card regions for a JSON backup."""
+        if self._busy:
+            self.notify_status("device backup refused: busy", refused=True)
+            return
+        try:
+            directory = bkmod.default_dir()
+        except Exception as exc:
+            self.notify_status(f"device backup refused: {exc}", refused=True)
+            return
+        self.push_screen(
+            DeviceBackupScreen(
+                DEVICE_BACKUP_REGIONS,
+                directory=directory,
+                basename="device-backup",
+            ),
+            self._device_backup_selected,
+        )
+
+    def _device_backup_paths(
+        self, request: DeviceBackupRequest
+    ) -> tuple[str, ...]:
+        directory = os.path.abspath(os.path.expanduser(request.directory))
+        basename = request.basename.strip()
+        if (
+            not basename
+            or os.path.basename(basename) != basename
+            or "/" in basename
+            or "\\" in basename
+        ):
+            raise ValueError("the base name must be one file name, not a path")
+        if basename.lower().endswith(".json"):
+            stem = basename[:-5]
+        else:
+            stem = basename
+        if not stem:
+            raise ValueError("the base name must not be empty")
+        if request.separate_files:
+            return tuple(
+                os.path.join(directory, f"{stem}-{region.lower()}.json")
+                for region in request.regions
+            )
+        return (os.path.join(directory, f"{stem}.json"),)
+
+    def _device_backup_selected(
+        self, request: DeviceBackupRequest | None
+    ) -> None:
+        if request is None:
+            self.notify_status("device backup cancelled; nothing read")
+            return
+        if self._busy:
+            self.notify_status("device backup refused: busy", refused=True)
+            return
+        try:
+            selection = capmod.selection(request.regions)
+            paths = self._device_backup_paths(request)
+        except (LookupError, ValueError, OSError) as exc:
+            self.notify_status(
+                f"device backup refused: {literal(str(exc))}", refused=True
+            )
+            return
+        existing = [path for path in paths if os.path.exists(path)]
+        if existing:
+            self.notify_status(
+                "device backup refused: output already exists: "
+                f"{literal(os.path.basename(existing[0]))}; nothing read",
+                refused=True,
+            )
+            return
+        if not self._exchange.acquire(blocking=False):
+            self.notify_status("device backup refused: busy", refused=True)
+            return
+        progress = CaptureProgressScreen("device backup", len(selection))
+        token = object()
+        self._device_backup_token = token
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._device_backup_token = None
+            self._exchange.release()
+            raise
+        self.call_after_refresh(
+            self._start_device_backup,
+            selection,
+            paths,
+            progress,
+            token,
+        )
+
+    def _start_device_backup(
+        self,
+        selection: tuple[banks.Slot, ...],
+        paths: tuple[str, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        if token is not self._device_backup_token:
+            return
+        worker = self._device_backup_worker(selection, paths, progress, token)
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _device_backup_worker(
+        self,
+        selection: tuple[banks.Slot, ...],
+        paths: tuple[str, ...],
+        progress: CaptureProgressScreen,
+        token: object,
+    ) -> None:
+        """**MIDI only.** The complete backup is written on the UI thread."""
+        outcome: capmod.CaptureOutcome | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                outcome = capmod.capture(
+                    self.device,
+                    selection,
+                    cancel=progress.cancel,
+                    progress=lambda _slot, done, _total, **counts: (
+                        self.call_from_thread(
+                            progress.update_progress, done, **counts
+                        )
+                    ),
+                )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        if failure is not None:
+            self.call_from_thread(
+                self._device_backup_failed, progress, token, str(failure)
+            )
+        elif outcome is not None:
+            self.call_from_thread(
+                self._finish_device_backup, progress, token, outcome, paths
+            )
+
+    def _retire_device_backup(
+        self, progress: CaptureProgressScreen, token: object
+    ) -> bool:
+        if token is not self._device_backup_token:
+            return False
+        self._device_backup_token = None
+        self._capture_cancels.discard(progress.cancel)
+        with contextlib.suppress(Exception):
+            if self.screen is progress:
+                self.pop_screen()
+        return True
+
+    def _device_backup_failed(
+        self, progress: CaptureProgressScreen, token: object, message: str
+    ) -> None:
+        if self._retire_device_backup(progress, token):
+            self.notify_status(
+                f"device backup failed: {literal(message)}; no files written",
+                refused=True,
+            )
+
+    def _write_device_backup_files(
+        self,
+        outcome: capmod.CaptureOutcome,
+        paths: tuple[str, ...],
+    ) -> None:
+        by_region: dict[str, list[bkmod.DeviceBackupItem]] = {}
+        for captured in outcome.records:
+            region = captured.slot.region.id
+            by_region.setdefault(region, []).append(
+                bkmod.DeviceBackupItem(
+                    region=region,
+                    number=captured.slot.index - captured.slot.region.first,
+                    kind=captured.slot.kind,
+                    body=captured.body,
+                )
+            )
+        if len(paths) == 1:
+            all_items = [
+                item for values in by_region.values() for item in values
+            ]
+            groups = [(paths[0], all_items)]
+        else:
+            groups = [
+                (path, by_region[region])
+                for path, region in zip(
+                    paths,
+                    by_region,
+                    strict=True,
+                )
+            ]
+        written: list[str] = []
+        try:
+            for path, items in groups:
+                bkmod.save_device(
+                    items,
+                    device_id=self.device.device_id,
+                    path=path,
+                )
+                written.append(path)
+        except Exception:
+            for path in written:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            raise
+
+    def _finish_device_backup(
+        self,
+        progress: CaptureProgressScreen,
+        token: object,
+        outcome: capmod.CaptureOutcome,
+        paths: tuple[str, ...],
+    ) -> None:
+        if not self._retire_device_backup(progress, token):
+            return
+        if outcome.cancelled:
+            self.notify_status(
+                f"device backup cancelled after {outcome.attempted}/"
+                f"{outcome.planned}; no files written",
+                refused=True,
+            )
+            return
+        if outcome.failures or outcome.unattempted:
+            self.notify_status(
+                f"device backup incomplete: {len(outcome.failures)} failed, "
+                f"{len(outcome.unattempted)} unattempted; no files written",
+                refused=True,
+            )
+            return
+        try:
+            self._write_device_backup_files(outcome, paths)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.notify_status(
+                f"device backup failed: {literal(str(exc))}; no files written",
+                refused=True,
+            )
+            return
+        if len(paths) == 1:
+            destination = literal(paths[0])
+        else:
+            directory = literal(os.path.dirname(paths[0]))
+            destination = f"{len(paths)} files in {directory}"
+        self.notify_status(
+            f"device backup saved {len(outcome.records)} record(s) to "
+            f"{destination}; s restores one selected slot"
+        )
+
     # --- the library's send to the unit ------------------------------------
 
     def request_library_send(self, bank: Any) -> None:
@@ -1805,6 +2085,7 @@ class EmorphedApp(App[None]):
                 outcome,
                 token,
                 status_screen,
+                targets,
             )
 
     def _retire_send(
@@ -1831,12 +2112,40 @@ class EmorphedApp(App[None]):
             return
         self._say_on(status_screen, f"send failed: {message}", refused=True)
 
+    def _note_live_preset_name(self, index: int, name: str) -> None:
+        """Record a slot's written or restored name as the live one.
+
+        The write has already been read back, so the name it agreed on is
+        the unit's name for that slot; the browser should show it without
+        waiting for ``r``. Only P-RAM is a send target.
+        """
+        region = banks.region("P-RAM")
+        number = index - region.first
+        if not 0 <= number < region.count:
+            return
+        self.catalog.set_live_name(region.id, number, name)
+        if self.favorites is not None:
+            self.favorites.refresh_names(
+                lambda bank, slot: self.catalog.live_name(bank, slot)
+            )
+        live_path = getattr(self, "_live_names_path", None)
+        if live_path is None:
+            return
+        try:
+            _livenames.save(
+                names={_livenames.key(region.id, number): name},
+                path=live_path,
+            )
+        except Exception:
+            _ = None
+
     def _finish_library_send(
         self,
         progress: SendProgressScreen,
         outcome: presetsend.SendOutcome,
         token: object,
         status_screen: Any = None,
+        targets: Any = (),
     ) -> None:
         if not self._retire_send(progress, token):
             return
@@ -1844,6 +2153,17 @@ class EmorphedApp(App[None]):
         # reverses a send one slot at a time.
         for index, words in outcome.previous:
             self._push_change(PresetChange(index, words))
+        by_index = {
+            target.index: msg.decode_name(
+                msg.from_words(target.body)[: msg.NAME_CHARS]
+            ).rstrip()
+            for target in targets
+        }
+        for index in outcome.sent:
+            if index in by_index:
+                self._note_live_preset_name(index, by_index[index])
+        if outcome.sent:
+            self._refill_keeping_place()
         parts = [f"wrote {len(outcome.sent)} preset(s)"]
         if outcome.failures:
             parts.append(f"{len(outcome.failures)} failed")
@@ -1903,7 +2223,9 @@ class EmorphedApp(App[None]):
             return None
         return str(value) if value else None
 
-    def _send_file_picked(self, path: str | None) -> None:
+    def _send_file_picked(  # noqa: PLR0911 -- one refusal per source kind
+        self, path: str | None
+    ) -> None:
         if not path:
             self.notify_status("send cancelled; nothing sent")
             return
@@ -1913,6 +2235,11 @@ class EmorphedApp(App[None]):
             self.notify_status(
                 f"send refused: {refusal}; nothing sent", refused=True
             )
+            return
+        # One of our own backup envelopes: `s` restores it instead of
+        # treating it as a SysEx container.
+        if path.lower().endswith(".json"):
+            self._restore_backup(path)
             return
         try:
             source = importer.read_import(path)
@@ -2131,6 +2458,555 @@ class EmorphedApp(App[None]):
             ConfirmScreen(text, confirm="Send", danger=True),
             lambda yes: self._send_confirmed(plan.targets, yes, None),
         )
+
+    def _restore_backup(self, path: str) -> None:
+        """``s`` on one of our own backup envelopes: reload it, fenced."""
+        try:
+            plan = bkmod.restore_plan(path)
+        except (OSError, ValueError) as exc:
+            try:
+                bundle = bkmod.device_restore_plan(path)
+            except (OSError, ValueError):
+                self.notify_status(
+                    f"restore refused: {literal(str(exc))}; nothing sent",
+                    refused=True,
+                )
+                return
+            self._offer_device_backup_record(path, bundle)
+            return
+        if self._config_path is not None:
+            with contextlib.suppress(OSError):
+                cfgmod.settings().save_ui_state(
+                    "import_dir",
+                    os.path.dirname(path),
+                    self._config_path,
+                )
+        if plan.kind == bkmod.KIND_MIDIMAP:
+            self._restore_midimap_backup(plan)
+        else:
+            self._restore_preset_backup(plan)
+
+    def _offer_device_backup_record(
+        self,
+        path: str,
+        records_in_file: Sequence[bkmod.DeviceRestoreRecord],
+        *,
+        selected: tuple[str, ...] | None = None,
+        message: str = "",
+    ) -> None:
+        """Choose record categories before choosing individual slots."""
+        present = {item.region for item in records_in_file}
+        choices = tuple(
+            (region, self._restore_region_label(region, label))
+            for region, label in DEVICE_BACKUP_REGIONS
+            if region in present
+        )
+        if selected is None:
+            selected = self._default_restore_regions(present)
+        self.push_screen(
+            MultiSelectScreen(
+                f"Restore from {literal(os.path.basename(path))}",
+                choices=choices,
+                selected=selected,
+                hint=(
+                    "enter restore selected banks · i choose single slots · "
+                    "a all · n none · esc cancel"
+                ),
+                individual_action=True,
+            ),
+            lambda result: self._device_restore_types_chosen(
+                path, records_in_file, result, message
+            ),
+        )
+
+    @staticmethod
+    def _default_restore_regions(present: set[str]) -> tuple[str, ...]:
+        """Prefer RAM sources; card data is a fallback, not an extra source."""
+        selected: list[str] = []
+        for ram, card in (("P-RAM", "P-CARD"), ("M-RAM", "M-CARD")):
+            if ram in present:
+                selected.append(ram)
+            elif card in present:
+                selected.append(card)
+        return tuple(selected)
+
+    @staticmethod
+    def _restore_region_label(region: str, label: str) -> str:
+        if region in {"P-CARD", "M-CARD"}:
+            return f"{label} → matching RAM slots"
+        if region in {"H-RAM", "H-CARD"}:
+            return f"{label} · no restore path"
+        return label
+
+    def _device_restore_types_chosen(
+        self,
+        path: str,
+        records_in_file: Sequence[bkmod.DeviceRestoreRecord],
+        result: MultiSelectResult | None,
+        message: str = "",
+    ) -> None:
+        if message:
+            self.notify_status(message, refused=True)
+        if result is None:
+            self.notify_status("restore cancelled; nothing sent")
+            return
+        selected_regions = {str(region) for region in result.selected}
+        conflict = self._restore_source_conflict(selected_regions)
+        if conflict is not None:
+            self._offer_device_backup_record(
+                path,
+                records_in_file,
+                selected=tuple(sorted(selected_regions)),
+                message=conflict,
+            )
+            return
+        records = tuple(
+            item for item in records_in_file if item.region in selected_regions
+        )
+        if not result.individual:
+            self._restore_device_records_chosen(
+                path,
+                records,
+                tuple(range(len(records))),
+            )
+            return
+        choices = tuple(
+            (
+                index,
+                f"{item.region} {item.number:03d} · "
+                f"{item.name or '(unnamed)'}"
+                + (
+                    " · read-only"
+                    if item.region not in {"P-RAM", "M-RAM"}
+                    else ""
+                ),
+            )
+            for index, item in enumerate(records)
+        )
+        self.push_screen(
+            MultiSelectScreen(
+                "Restore which slots?",
+                choices=choices,
+                hint=(
+                    "space mark/unmark · a select all slots · n none · "
+                    "enter restore · esc cancel"
+                ),
+            ),
+            lambda chosen: self._restore_device_records_chosen(
+                path,
+                records,
+                None if chosen is None else chosen.selected,
+            ),
+        )
+
+    def _restore_device_records_chosen(  # noqa: PLR0911
+        self,
+        path: str,
+        records_in_file: Sequence[bkmod.DeviceRestoreRecord],
+        selected: tuple[Any, ...] | None,
+    ) -> None:
+        if selected is None:
+            self.notify_status("restore cancelled; nothing sent")
+            return
+        chosen = tuple(records_in_file[int(index)] for index in selected)
+        if any(item.region in {"H-RAM", "H-CARD"} for item in chosen):
+            self.notify_status(
+                "restore refused: hyperpreset records have no restore path "
+                "in this build; unmark them and try again",
+                refused=True,
+            )
+            return
+        preset_sources = {
+            item.region for item in chosen if item.kind == banks.Kind.PRESET
+        }
+        midimap_sources = {
+            item.region for item in chosen if item.kind == banks.Kind.MIDIMAP
+        }
+        if {"P-RAM", "P-CARD"} <= preset_sources:
+            self.notify_status(
+                "restore refused: P-RAM and P-CARD both target the same "
+                "P-RAM slots; choose one preset source",
+                refused=True,
+            )
+            return
+        if {"M-RAM", "M-CARD"} <= midimap_sources:
+            self.notify_status(
+                "restore refused: M-RAM and M-CARD both target the same "
+                "M-RAM slots; choose one midimap source",
+                refused=True,
+            )
+            return
+        if preset_sources and midimap_sources:
+            self.notify_status(
+                "restore refused: choose one stored type at a time",
+                refused=True,
+            )
+            return
+        if preset_sources:
+            if not preset_sources <= {"P-RAM", "P-CARD"}:
+                self.notify_status(
+                    "restore refused: unsupported preset source",
+                    refused=True,
+                )
+                return
+            targets = tuple(
+                presetsend.SendTarget(
+                    index=banks.region("P-RAM").first + item.number,
+                    body=msg.to_words(item.words),
+                    name=item.name,
+                    source_label=f"backup {os.path.basename(path)}",
+                )
+                for item in chosen
+                if item.kind == banks.Kind.PRESET
+            )
+            card_note = (
+                "Card presets will be restored into matching P-RAM slots.\n"
+                if "P-CARD" in preset_sources
+                else ""
+            )
+            text = (
+                f"Restore {len(targets)} P-RAM preset(s) from "
+                f"{literal(os.path.basename(path))}?\n"
+                f"{card_note}"
+                "Every target is read and safety-copied first; each write is "
+                "read back, and an agreed one can be undone with z."
+            )
+            self.push_screen(
+                ConfirmScreen(text, confirm="Restore", danger=True),
+                lambda yes: self._send_confirmed(targets, yes, None),
+            )
+            return
+        if len(chosen) > 1:
+            self._restore_midimap_records(path, chosen)
+            return
+        item = chosen[0]
+        plan = bkmod.RestorePlan(
+            path=path,
+            kind=bkmod.KIND_MIDIMAP,
+            slot=str(banks.region("M-RAM").first + item.number),
+            name=item.name,
+            words=item.words,
+        )
+        self._restore_midimap_backup(plan)
+
+    @staticmethod
+    def _restore_source_conflict(regions: set[str]) -> str | None:
+        for ram, card, label in (
+            ("P-RAM", "P-CARD", "preset"),
+            ("M-RAM", "M-CARD", "midimap"),
+        ):
+            if ram in regions and card in regions:
+                return (
+                    f"restore refused: choose either {ram} or {card} "
+                    f"for {label}s; card data maps to the matching RAM slots"
+                )
+        return None
+
+    def _restore_midimap_records(
+        self,
+        path: str,
+        items: Sequence[bkmod.DeviceRestoreRecord],
+    ) -> None:
+        """Restore several M-RAM records with one safety/read-back sweep."""
+        refusal = self._editor.gate.refuse()
+        if refusal is not None:
+            self.notify_status(f"restore refused: {refusal}", refused=True)
+            return
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self.notify_status("restore refused: busy", refused=True)
+            return
+        indices = tuple(
+            banks.region("M-RAM").first + item.number for item in items
+        )
+        words = tuple(item.words for item in items)
+        self.notify_status(
+            f"restoring {len(items)} M-RAM midimap(s) from "
+            f"{literal(os.path.basename(path))}"
+        )
+        worker = self._restore_midimap_records_worker(indices, words)
+        self._active_workers.add(id(worker))
+
+    @work(thread=True)
+    def _restore_midimap_records_worker(
+        self,
+        indices: tuple[int, ...],
+        words: tuple[tuple[int, ...], ...],
+    ) -> None:
+        """**MIDI only** -- safety-copy, store and read back several maps."""
+        previous: list[tuple[int, tuple[int, ...]]] = []
+        results: list[tuple[int, bool, str]] = []
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                # Prepare every target before the first store.
+                for index in indices:
+                    current = tuple(self.device.read_midimap(index))
+                    bkmod.save_midimap(
+                        current,
+                        device_id=self.device.device_id,
+                        slot=index,
+                        directory=self._backup_dir(),
+                        source="emorphed (device restore safety)",
+                    )
+                    previous.append((index, current))
+                for index, sent in zip(indices, words, strict=True):
+                    self.device.send_midimap(index, list(sent))
+                    stored = tuple(self.device.read_midimap(index))
+                    agreed = sum(
+                        a == b for a, b in zip(sent, stored, strict=False)
+                    )
+                    ok = len(stored) == len(sent) and agreed == len(sent)
+                    results.append(
+                        (
+                            index,
+                            ok,
+                            f"read back {agreed}/{len(sent)} words agree",
+                        )
+                    )
+                    if not ok:
+                        break
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        self.call_from_thread(
+            self._finish_midimap_records,
+            previous,
+            results,
+            failure,
+        )
+
+    def _finish_midimap_records(
+        self,
+        previous: Sequence[tuple[int, tuple[int, ...]]],
+        results: Sequence[tuple[int, bool, str]],
+        failure: BaseException | None,
+    ) -> None:
+        if failure is not None:
+            self.notify_status(
+                f"restore midimaps failed: {literal(str(failure))}",
+                refused=True,
+            )
+            return
+        agreed = [result for result in results if result[1]]
+        for index, old_words in previous[: len(agreed)]:
+            self._push_change(MidimapChange(index, old_words))
+        if len(agreed) == len(previous) and len(results) == len(previous):
+            self._midimap_backed_up = True
+            self.notify_status(
+                f"restored {len(agreed)} M-RAM midimap(s); "
+                "safety-copied and read back; z undoes"
+            )
+            return
+        self.notify_status(
+            f"restore midimaps incomplete: {len(agreed)} agreed, "
+            f"{len(previous) - len(agreed)} not restored",
+            refused=True,
+        )
+
+    def _restore_preset_backup(self, plan: Any) -> None:
+        try:
+            index = int(plan.slot)
+        except (TypeError, ValueError):
+            self.notify_status(
+                "restore refused: "
+                f"{literal(os.path.basename(plan.path))} names no preset "
+                "slot; nothing sent",
+                refused=True,
+            )
+            return
+        region = banks.region("P-RAM")
+        if not region.first <= index <= region.last:
+            self.notify_status(
+                f"restore refused: preset {index} is not a writable P-RAM "
+                "slot; nothing sent",
+                refused=True,
+            )
+            return
+        try:
+            body = msg.to_words(plan.words)
+            records.validate_body(body, banks.Kind.PRESET)
+        except (ValueError, msg.ProtocolError) as exc:
+            self.notify_status(
+                f"restore refused: {literal(str(exc))}; nothing sent",
+                refused=True,
+            )
+            return
+        name = (
+            plan.name or msg.decode_name(plan.words[: msg.NAME_CHARS]).rstrip()
+        )
+        number = index - region.first
+        text = (
+            f"Restore {region.id} {number:03d} from backup "
+            f"{literal(os.path.basename(plan.path))} ({literal(name)})?\n"
+            "This overwrites the stored preset. The target is read and "
+            "safety-copied first; the write is read back, and it can be "
+            "undone with z."
+        )
+        target = presetsend.SendTarget(
+            index=index,
+            body=body,
+            name=name,
+            source_label=f"backup {os.path.basename(plan.path)}",
+        )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Restore", danger=True),
+            lambda yes: self._send_confirmed((target,), yes, None),
+        )
+
+    def _restore_midimap_backup(self, plan: Any) -> None:
+        try:
+            loc = int(plan.slot)
+        except (TypeError, ValueError):
+            self.notify_status(
+                "restore refused: "
+                f"{literal(os.path.basename(plan.path))} names no midimap "
+                "location; nothing sent",
+                refused=True,
+            )
+            return
+        region = banks.region("M-RAM")
+        if not region.first <= loc < region.first + region.count:
+            self.notify_status(
+                f"restore refused: midimap {loc} is outside writable "
+                f"M-RAM {region.first:02d}-{region.last:02d}; card "
+                "midimaps are not writable; nothing sent",
+                refused=True,
+            )
+            return
+        text = (
+            f"Restore midimap M{loc:02d} from backup "
+            f"{literal(os.path.basename(plan.path))} "
+            f"({literal(plan.name or 'no name')})?\n"
+            "This erases the stored midimap. It is read and safety-copied "
+            "first; the store is read back, and it can be undone with z."
+        )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Restore", danger=True),
+            lambda yes: self._restore_midimap_confirmed(loc, plan, yes),
+        )
+
+    def _restore_midimap_confirmed(
+        self, loc: int, plan: Any, confirmed: bool | None
+    ) -> None:
+        if not confirmed:
+            self.notify_status("restore cancelled; nothing sent")
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(f"restore refused: {refusal}", refused=True)
+            return
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self.notify_status("restore refused: busy", refused=True)
+            return
+        _worker = self._restore_midimap_backup_worker(loc, list(plan.words))
+        self._active_workers.add(id(_worker))
+
+    @work(thread=True)
+    def _restore_midimap_backup_worker(
+        self, loc: int, words: list[int]
+    ) -> None:
+        """**MIDI only** -- safety-copy the target, store, read it back."""
+        failure: BaseException | None = None
+        backup_failed: BaseException | None = None
+        current: list[int] | None = None
+        stored: list[int] | None = None
+        try:
+            with self._busy_gate:
+                current = list(self.device.read_midimap(loc))
+                try:
+                    bkmod.save_midimap(
+                        current,
+                        device_id=self.device.device_id,
+                        slot=loc,
+                        directory=self._backup_dir(),
+                        source="emorphed (midimap restore)",
+                    )
+                except Exception as exc:
+                    backup_failed = exc
+                else:
+                    self.device.send_midimap(loc, list(words))
+                    stored = list(self.device.read_midimap(loc))
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        self.call_from_thread(
+            self._finish_midimap_restore,
+            loc,
+            list(words),
+            stored,
+            failure,
+            backup_failed,
+            current,
+        )
+
+    def _finish_midimap_restore(  # noqa: C901, PLR0913, PLR0917
+        self,
+        loc: int,
+        words: list[int],
+        stored: list[int] | None,
+        failure: BaseException | None,
+        backup_failed: BaseException | None,
+        current: list[int] | None = None,
+    ) -> None:
+        top = getattr(self, "_edit_screen", None)
+        if top is None:
+            top = self.screen
+        refused = True
+        if failure is not None:
+            sentence = f"restore failed: {failure}"
+        elif backup_failed is not None:
+            sentence = (
+                f"restore refused: could not back up M{loc:02d}: "
+                f"{backup_failed}; nothing sent"
+            )
+        elif stored is None or len(stored) != len(words):
+            sentence = (
+                f"restore M{loc:02d}: read-back was "
+                f"{0 if stored is None else len(stored)} words, not "
+                f"{len(words)}"
+            )
+        else:
+            agreed = sum(
+                1 for a, b in zip(words, stored, strict=False) if a == b
+            )
+            if agreed == len(words):
+                refused = False
+                self._remember_midimap_name(loc, words)
+                opened = getattr(self, "_current_midimap_index", None) == loc
+                if opened:
+                    self._current_midimap_words = list(words)
+                    self._mark_midimap_unstored(False)
+                    if top is not None and hasattr(top, "update_params"):
+                        params = {off: words[off] for off in range(len(words))}
+                        with contextlib.suppress(Exception):
+                            top.update_params(params)
+                    if top is not None and hasattr(top, "set_unstored"):
+                        with contextlib.suppress(Exception):
+                            top.set_unstored(False)
+                if current is not None and len(current) == len(words):
+                    self._changes.append(MidimapChange(loc, tuple(current)))
+                with contextlib.suppress(Exception):
+                    self._after_midimap_edit()
+                sentence = (
+                    f"restored M{loc:02d} from backup "
+                    f"(read back {agreed}/{len(words)} words agree); "
+                    "z undoes"
+                )
+            else:
+                sentence = (
+                    f"restore M{loc:02d}: read-back disagreed "
+                    f"({agreed}/{len(words)} words agree); nothing logged"
+                )
+        self.notify_status(sentence, refused=refused)
+        if top is not None and hasattr(top, "say"):
+            with contextlib.suppress(Exception):
+                top.say(sentence, refused=refused)
 
     def action_midimap_edit(self) -> None:
         """Read the current midimap in a worker, then open the editor."""
@@ -3557,6 +4433,12 @@ class EmorphedApp(App[None]):
                     raise
                 if ok:
                     presets += 1
+                    self._note_live_preset_name(
+                        change.index,
+                        msg.decode_name(
+                            tuple(change.words)[: msg.NAME_CHARS]
+                        ).rstrip(),
+                    )
                 else:
                     not_applied.append(record)
                     if why:
@@ -3564,7 +4446,7 @@ class EmorphedApp(App[None]):
         # Push back what was not applied, oldest-first.
         for record in reversed(not_applied):
             self._undo_log.push(record)
-        if self.favorites is not None:
+        if self.favorites is not None or presets:
             self._refill_keeping_place()
         parts = []
         if favourites:
@@ -3591,22 +4473,22 @@ class EmorphedApp(App[None]):
         if presets:
             parts.append(f"{presets} preset{'s' if presets != 1 else ''}")
         if parts:
-            msg = "undid " + ", ".join(parts)
+            text = "undid " + ", ".join(parts)
             if not_applied:
-                msg += (
+                text += (
                     f"; {len(not_applied)} could not be applied "
                     "-- press z again"
                 )
                 if refusals:
-                    msg += f" ({refusals[0]})"
+                    text += f" ({refusals[0]})"
 
         elif not_applied:
-            msg = f"{len(not_applied)} could not be applied -- press z again"
+            text = f"{len(not_applied)} could not be applied -- press z again"
             if refusals:
-                msg += f" ({refusals[0]})"
+                text += f" ({refusals[0]})"
         else:
-            msg = "undid"
-        self.notify_status(msg)
+            text = "undid"
+        self.notify_status(text)
 
     def _undo_favourite(self, change: FavouriteChange) -> None:
         if self.favorites is None:
@@ -3871,6 +4753,140 @@ class EmorphedApp(App[None]):
         if not self._current or row is None or row >= len(self._current):
             return None
         return self._current[row]
+
+    # --- initialising stored presets from the default ----------------------
+
+    def action_init_slot(self) -> None:
+        """``N``: initialise the slot under the cursor from P-ROM's default."""
+        self._init_begin(whole_bank=False)
+
+    def action_init_bank(self) -> None:
+        """``ctrl+n``: initialise every P-RAM preset from P-ROM's default."""
+        self._init_begin(whole_bank=True)
+
+    def _init_begin(self, *, whole_bank: bool) -> None:
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(f"init refused: {refusal}", refused=True)
+            return
+        if self._busy:
+            self.notify_status("init refused: busy", refused=True)
+            return
+        region = banks.region("P-RAM")
+        if whole_bank:
+            if self._current_bank != region.id:
+                self.notify_status(
+                    f"init bank refused: only {region.id} holds writable "
+                    f"presets; {self._current_bank} has no write message "
+                    "in this build",
+                    refused=True,
+                )
+                return
+            indices = list(range(region.first, region.last + 1))
+            text = (
+                f"Initialise all {len(indices)} {region.id} presets from "
+                "the unit's default preset (P-ROM 127)?\n"
+                "Every stored P-RAM preset is replaced. Every target is read "
+                "and safety-copied first; each write is read back, and an "
+                "agreed one can be undone with z."
+            )
+        else:
+            entry = self._cursor_entry()
+            if entry is None:
+                self.notify_status(
+                    "init refused: no slot under the cursor", refused=True
+                )
+                return
+            if entry.kind != banks.Kind.PRESET or entry.bank_id != region.id:
+                self.notify_status(
+                    f"init refused: only {region.id} presets can be "
+                    f"initialised; {entry.bank_id} is not writable",
+                    refused=True,
+                )
+                return
+            indices = [entry.index]
+            number = entry.index - region.first
+            text = (
+                f"Initialise {region.id} {number:03d} from the unit's "
+                "default preset (P-ROM 127)?\n"
+                "This overwrites the stored preset. The target is read and "
+                "safety-copied first; the write is read back, and it can "
+                "be undone with z."
+            )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Initialise", danger=True),
+            lambda yes: self._init_confirmed(indices, yes),
+        )
+
+    def _init_confirmed(
+        self, indices: list[int], confirmed: bool | None
+    ) -> None:
+        if not confirmed:
+            self.notify_status("init cancelled; nothing sent")
+            return
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(f"init refused: {refusal}", refused=True)
+            return
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self.notify_status("init refused: busy", refused=True)
+            return
+        _worker = self._init_default_worker(indices)
+        self._active_workers.add(id(_worker))
+
+    @work(thread=True)
+    def _init_default_worker(self, indices: list[int]) -> None:
+        """**MIDI only.** Read the unit's own default preset once."""
+        words: list[int] | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                words = self.device.read_preset(DEFAULT_PRESET_INDEX)
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        self.call_from_thread(
+            self._init_default_ready, indices, words, failure
+        )
+
+    def _init_default_ready(
+        self,
+        indices: list[int],
+        words: list[int] | None,
+        failure: BaseException | None,
+    ) -> None:
+        if failure is not None or words is None:
+            reason = str(failure) if failure is not None else "no reply"
+            self.notify_status(
+                "init refused: could not read the default preset "
+                f"(P-ROM 127): {reason}; nothing sent",
+                refused=True,
+            )
+            return
+        try:
+            body = msg.to_words(words)
+            records.validate_body(body, banks.Kind.PRESET)
+        except (ValueError, msg.ProtocolError) as exc:
+            self.notify_status(
+                f"init refused: the default preset did not read back as a "
+                f"valid preset: {exc}; nothing sent",
+                refused=True,
+            )
+            return
+        name = msg.decode_name(words[: msg.NAME_CHARS]).rstrip()
+        targets = tuple(
+            presetsend.SendTarget(
+                index=index,
+                body=body,
+                name=name,
+                source_label="P-ROM 127",
+            )
+            for index in indices
+        )
+        self._send_confirmed(targets, True, None)
 
     def action_reset_midimap(self) -> None:
         entry = self._cursor_entry()
@@ -4420,13 +5436,14 @@ class EmorphedApp(App[None]):
         self.call_from_thread(self._adopt_kind, kind, names)
 
     def _verify_catalog_now(self) -> None:
-        """Re-read every kind's names once, in the background.
+        """Re-read every kind's names once, in the background, with progress.
 
         The catalog on disk is a cache: it paints the window, but it can be
         a day old. This corrects it from the unit -- one list request per
         kind, silent -- without blocking the first frame and without moving
-        the cursor. It shares the one-exchange lock, so it can never overlap
-        a user action; if the wire is busy it simply does not run this time.
+        the cursor. It holds the one exchange while it runs, so a progress
+        modal says so and owns the keys; escape/q stops after the list in
+        flight. If the wire is already busy it does not run this time.
         """
         if self._demo:
             return
@@ -4434,21 +5451,44 @@ class EmorphedApp(App[None]):
             return
         if not self._exchange.acquire(blocking=False):
             return
-        _worker = self._verify_catalog_worker()
-        self._active_workers.add(id(_worker))
+        progress = StartupProgressScreen(tuple(banks.Kind.ALL))
+        token = object()
+        self._startup_token = token
+        self._startup_progress = progress
+        self._capture_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._capture_cancels.discard(progress.cancel)
+            self._startup_token = None
+            self._startup_progress = None
+            self._exchange.release()
+            raise
+        worker = self._verify_catalog_worker(progress, token)
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
 
     @work(thread=True)
-    def _verify_catalog_worker(self) -> None:
-        """**MIDI only** -- all three name lists, quiet, best-effort.
+    def _verify_catalog_worker(
+        self, progress: StartupProgressScreen, token: object
+    ) -> None:
+        """**MIDI only** -- all three name lists, best-effort.
 
         Whatever was read last time is already on screen when this runs, so
         it only ever *corrects* the display. A failure keeps the stored names
-        (and says so); success says nothing, because the user did not ask
-        for it and three "read N names" lines would bury the startup status.
+        (and says so); the progress modal reports each kind as it lands.
+        Cancellation is between lists, after the reply in flight.
         """
+        kinds = tuple(banks.Kind.ALL)
+        total = len(kinds)
+        cancelled = False
         try:
             with self._busy_gate:
-                for kind in banks.Kind.ALL:
+                for done, kind in enumerate(kinds, start=1):
+                    if progress.cancel.is_set():
+                        cancelled = True
+                        break
                     try:
                         names = self.device.names(kind)
                     except _BRIDGE_ERRORS as exc:
@@ -4458,14 +5498,65 @@ class EmorphedApp(App[None]):
                             f"keeping the ones read last time",
                             refused=True,
                         )
+                        self.call_from_thread(
+                            progress.set_progress, kind, done, total
+                        )
+                        if progress.cancel.is_set():
+                            cancelled = True
+                            break
                         continue
-                    self.call_from_thread(self._adopt_kind_quiet, kind, names)
+                    self.call_from_thread(
+                        self._startup_kind_done,
+                        progress,
+                        kind,
+                        names,
+                        done,
+                        total,
+                    )
+                    if progress.cancel.is_set():
+                        cancelled = True
+                        break
         finally:
             self._exchange.release()
             try:
                 self._active_workers.discard(id(get_current_worker()))
             except Exception:  # noqa: S110
                 pass
+        self.call_from_thread(
+            self._finish_startup_verify, progress, token, cancelled
+        )
+
+    def _startup_kind_done(
+        self,
+        progress: StartupProgressScreen,
+        kind: str,
+        names: list[str],
+        done: int,
+        total: int,
+    ) -> None:
+        self._adopt_kind_quiet(kind, names)
+        progress.set_progress(kind, done, total)
+
+    def _finish_startup_verify(
+        self,
+        progress: StartupProgressScreen,
+        token: object,
+        cancelled: bool,
+    ) -> None:
+        if token is not self._startup_token:
+            return
+        self._startup_token = None
+        self._startup_progress = None
+        self._capture_cancels.discard(progress.cancel)
+        with contextlib.suppress(Exception):
+            if self.screen is progress:
+                self.pop_screen()
+        if cancelled:
+            self.notify_status(
+                "name check stopped; the names already shown stay"
+            )
+        else:
+            self.notify_status("names checked against the unit")
 
     def _adopt_kind_quiet(self, kind: str, names: list[str]) -> None:
         self._adopt_kind(kind, names, quiet=True)
@@ -4832,6 +5923,9 @@ Keys
   L         sysex library: import, capture, send, annotate
             in the library: l preview · p auto-play
   S         scan names
+  B         choose RAM/card regions and save a JSON device backup
+  N         init this P-RAM slot from P-ROM 127 (the default preset)
+  ctrl+n    init every P-RAM preset from P-ROM 127
   i         what the unit says it is
   q         quit
 """

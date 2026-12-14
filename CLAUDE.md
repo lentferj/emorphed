@@ -183,7 +183,10 @@ each rule below is a rule, not a suggestion:
 - The midimap editor's rows are collapsed to one summary row per channel by
   default; they expand on Enter and collapse again. `c` toggles all channels
   open/closed. Each channel's selected preset appears by name, and `+`/`-` steps
-  through presets rolling across bank boundaries.
+  through presets rolling across bank boundaries. `e` toggles the cursor
+  channel's `Ch. Enable` word from the collapsed row (or any row of that
+  channel) without expanding it, through the same gate, read-back and undo
+  path as any other parameter.
 
 Preset writes are **fenced too**, and only through the library send
 (`i` in the library, `morphcli db-send`) or the file send
@@ -222,6 +225,20 @@ read-back is the only proof accepted.
   RAM 0 the factory default again.
 - **Nothing is written in `--demo`.** The demo device accepts the write in
   memory so the flow is testable; it opens no port.
+- **A backup envelope is restored by `s`.** One of emorphed's own `.json`
+  files goes back through the same fence: a preset envelope is a normal
+  `presetsend` send to its recorded P-RAM slot; a midimap envelope is read
+  and safety-copied, stored with `send_midimap`, and read back before it is
+  reported, with `z` undo. Card midimaps (16-31) and a slot outside P-RAM
+  are refused, and a foreign or truncated file is refused before any write.
+  There is no CLI `backup restore`.
+- **Init (`N` / `ctrl+n`) is a send.** It copies the unit's own default
+  preset, read from P-ROM 127 (the manual's `-defPreset-` on p.139, listed
+  at 127 on p.162), into the cursor's P-RAM slot or all 128 P-RAM slots.
+  No default preset bytes are embedded in the repository. The gate, a
+  named confirmation, the per-target safety copy, read-back and `z` undo
+  all apply; non-P-RAM banks are refused. The path is synthetic until a
+  bench runs it (TODO item 14).
 
 There is still no whole-bank restore and no preset *export* command. The
 CLI `db-send` writes the rows the library holds, one body at a time.

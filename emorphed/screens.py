@@ -26,9 +26,17 @@ from typing import Any, ClassVar
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Label, Static
+from textual.widgets import (
+    Checkbox,
+    DataTable,
+    Input,
+    Label,
+    RadioButton,
+    RadioSet,
+    Static,
+)
 
 from emorphed.text import escape, literal
 from emu import banks
@@ -45,13 +53,18 @@ __all__ = [
     "VIEW_BANK_FAVOURITES",
     "VIEW_CYCLE",
     "VIEW_LABEL",
+    "DeviceBackupRequest",
+    "DeviceBackupScreen",
     "KeyHints",
     "MidimapPickerScreen",
+    "MultiSelectResult",
+    "MultiSelectScreen",
     "PickerPosition",
     "PresetPickerScreen",
     "PreviewProgressScreen",
     "PromptScreen",
     "ReportScreen",
+    "StartupProgressScreen",
     "escape",
     "literal",
     "wrap_blocks",
@@ -69,6 +82,276 @@ class ReportScreen(_Frame):
         ("q", "close", "Close"),
         ("enter", "close", "Close"),
     ]
+
+
+@dataclass(frozen=True)
+class DeviceBackupRequest:
+    """The regions and output shape chosen for one device backup."""
+
+    regions: tuple[str, ...]
+    directory: str
+    basename: str
+    separate_files: bool
+
+
+class DeviceBackupScreen(ModalScreen[DeviceBackupRequest | None]):
+    """Choose the stored RAM/card regions for a device backup."""
+
+    DEFAULT_CSS = """
+    DeviceBackupScreen {
+        align: center middle;
+        background: $surface;
+    }
+    DeviceBackupScreen > Vertical {
+        width: 64%;
+        height: auto;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    DeviceBackupScreen .hint {
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS: ClassVar[list[Any]] = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("q", "cancel", "Cancel"),
+        Binding("a", "select_all", "Select all"),
+        Binding("n", "select_none", "Select none"),
+        Binding("enter", "confirm", "Backup", priority=True),
+    ]
+
+    def __init__(
+        self,
+        regions: tuple[tuple[str, str], ...],
+        *,
+        selected: tuple[str, ...] | None = None,
+        directory: str = "",
+        basename: str = "device-backup",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._regions = regions
+        self._selected = (
+            set(selected)
+            if selected is not None
+            else {key for key, _ in regions}
+        )
+        self._directory = directory
+        self._basename = basename
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("Device backup")
+            yield Static(
+                "Choose stored regions to read. "
+                "Nothing is written to the unit."
+            )
+            for key, label in self._regions:
+                yield Checkbox(
+                    label,
+                    value=key in self._selected,
+                    id=f"device-backup-{key}",
+                )
+            yield Label("Output")
+            with RadioSet(id="device-backup-output"):
+                yield RadioButton(
+                    "save into a single file",
+                    value=True,
+                    name="single",
+                )
+                yield RadioButton(
+                    "one file per selected region",
+                    name="separate",
+                )
+            yield Label("Directory")
+            yield Input(
+                value=self._directory,
+                placeholder="directory path",
+                id="device-backup-directory",
+            )
+            yield Label("Base name")
+            yield Input(
+                value=self._basename,
+                placeholder="backup file base name",
+                id="device-backup-basename",
+            )
+            yield Static("", id="device-backup-error", classes="hint")
+            yield Static(
+                "space mark/unmark · a all · n none · "
+                "tab move · enter start · esc cancel",
+                classes="hint",
+            )
+
+    def on_mount(self) -> None:
+        checkboxes = self.query(Checkbox)
+        if checkboxes:
+            checkboxes.first().focus()
+
+    def _set_all(self, value: bool) -> None:
+        for checkbox in self.query(Checkbox):
+            checkbox.value = value
+
+    def action_select_all(self) -> None:
+        self._set_all(True)
+
+    def action_select_none(self) -> None:
+        self._set_all(False)
+
+    def action_confirm(self) -> None:
+        selected = tuple(
+            key
+            for key, _label in self._regions
+            if self.query_one(f"#device-backup-{key}", Checkbox).value
+        )
+        directory = self.query_one("#device-backup-directory", Input).value
+        basename = self.query_one("#device-backup-basename", Input).value
+        output = self.query_one("#device-backup-output", RadioSet)
+        separate = output.pressed_button is not None and (
+            output.pressed_button.name == "separate"
+        )
+        if not selected:
+            self.query_one("#device-backup-error", Static).update(
+                "mark at least one region"
+            )
+            return
+        if not directory.strip():
+            self.query_one("#device-backup-error", Static).update(
+                "enter an output directory"
+            )
+            return
+        if not basename.strip():
+            self.query_one("#device-backup-error", Static).update(
+                "enter a base name"
+            )
+            return
+        self.dismiss(
+            DeviceBackupRequest(
+                selected,
+                directory.strip(),
+                basename.strip(),
+                separate,
+            )
+        )
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+@dataclass(frozen=True)
+class MultiSelectResult:
+    """A checked set, and whether the user chose individual-slot mode."""
+
+    selected: tuple[Any, ...]
+    individual: bool = False
+
+
+class MultiSelectScreen(ModalScreen[MultiSelectResult | None]):
+    """Checkbox selection for restore categories or stored slots."""
+
+    DEFAULT_CSS = """
+    MultiSelectScreen {
+        align: center middle;
+        background: $surface;
+    }
+    MultiSelectScreen > Vertical {
+        width: 72%;
+        height: 80%;
+        border: thick $accent;
+        background: $surface;
+        padding: 1 2;
+    }
+    MultiSelectScreen #multi-select-list {
+        height: 1fr;
+        scrollbar-size: 1 1;
+    }
+    MultiSelectScreen .hint {
+        color: $text-muted;
+    }
+    """
+
+    BINDINGS: ClassVar[list[Any]] = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("q", "cancel", "Cancel"),
+        Binding("a", "select_all", "Select all"),
+        Binding("n", "select_none", "Select none"),
+        Binding("i", "single_slots", "Choose single slots"),
+        Binding("enter", "confirm", "Confirm", priority=True),
+    ]
+
+    def __init__(
+        self,
+        title: str,
+        choices: tuple[tuple[Any, str], ...],
+        *,
+        selected: tuple[Any, ...] | None = None,
+        hint: str = "space mark/unmark · a all · n none · enter continue",
+        individual_action: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._title = title
+        self._choices = choices
+        self._selected = (
+            set(selected)
+            if selected is not None
+            else {key for key, _label in choices}
+        )
+        self._hint = hint
+        self._individual_action = individual_action
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(self._title)
+            with ScrollableContainer(id="multi-select-list"):
+                for index, (key, label) in enumerate(self._choices):
+                    yield Checkbox(
+                        label,
+                        value=key in self._selected,
+                        id=f"multi-select-{index}",
+                    )
+            yield Static(self._hint, classes="hint")
+
+    def on_mount(self) -> None:
+        checkboxes = self.query(Checkbox)
+        if checkboxes:
+            checkboxes.first().focus()
+
+    def _set_all(self, value: bool) -> None:
+        for checkbox in self.query(Checkbox):
+            checkbox.value = value
+
+    def action_select_all(self) -> None:
+        self._set_all(True)
+
+    def action_select_none(self) -> None:
+        self._set_all(False)
+
+    def action_confirm(self) -> None:
+        selected = tuple(
+            key
+            for index, (key, _label) in enumerate(self._choices)
+            if self.query_one(f"#multi-select-{index}", Checkbox).value
+        )
+        self.dismiss(
+            MultiSelectResult(selected, individual=False) if selected else None
+        )
+
+    def action_single_slots(self) -> None:
+        if not self._individual_action:
+            return
+        selected = tuple(
+            key
+            for index, (key, _label) in enumerate(self._choices)
+            if self.query_one(f"#multi-select-{index}", Checkbox).value
+        )
+        self.dismiss(
+            MultiSelectResult(selected, individual=True) if selected else None
+        )
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class KeyHints(_LibraryKeyHints):
@@ -91,12 +374,13 @@ class KeyHints(_LibraryKeyHints):
 
     # The family caps the shared legend and lets an app pick the cap. The
     # default of two lines is right for the canonical list, but emorphed's
-    # is longer: at a hundred columns it needs four, and a two-line cap
+    # is longer: with `s send file`, `N init slot` and `ctrl+n init bank`
+    # it needs four lines at 120 columns and five at 80, and a lower cap
     # would hide `*` rating, `z` undo, `w` write gate, `i` device -- and
     # `?` help and `q` quit, the two keys that tell you the rest exist and
-    # how to leave. Four shows the whole list at that width and still caps
-    # it on a narrow terminal.
-    MAX_LINES = 4
+    # how to leave. Five shows the whole list at 80 columns and still caps
+    # it on a narrower terminal.
+    MAX_LINES = 5
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -142,7 +426,10 @@ KEY_HINTS = _view_key(
             "d device ID",
             "k kind",
             "S scan device",
+            "B device backup",
             "s send file",
+            "N init slot",
+            "ctrl+n init bank",
             "* rating",
             "V rating filter",
             "z undo",
@@ -666,6 +953,102 @@ class PreviewProgressScreen(ModalScreen[None]):
 
     def on_key(self, event: Any) -> None:
         """Stop every key the screen below would otherwise act on."""
+        event.stop()
+        if event.key in ("escape", "q"):
+            self.action_request_cancel()
+
+
+#: Width of the startup check's bar, in cells.
+_STARTUP_BAR_WIDTH = 24
+
+
+def _startup_bar(done: int, total: int) -> str:
+    """A plain block bar; no clock, only what the worker reported."""
+    if total <= 0:
+        return "░" * _STARTUP_BAR_WIDTH
+    filled = round(_STARTUP_BAR_WIDTH * max(0, min(done, total)) / total)
+    return "█" * filled + "░" * (_STARTUP_BAR_WIDTH - filled)
+
+
+class StartupProgressScreen(ModalScreen[None]):
+    """Progress for the startup name check, and a cooperative cancel.
+
+    The catalog paints the first frame; the check then re-reads one silent
+    name list per kind from the unit. That holds the one exchange, so the
+    screen says what is happening instead of letting a keypress meet a bare
+    "busy". Every key is stopped; ``esc``/``q`` ask the worker to stop
+    between lists, and the dialog stays mounted until it actually does.
+    """
+
+    DEFAULT_CSS = """
+    StartupProgressScreen { align: center middle; background: $surface; }
+    StartupProgressScreen > Vertical {
+        width: 64%; height: auto; border: thick $accent;
+        background: $surface; padding: 1 2;
+    }
+    StartupProgressScreen .hint { color: $text-muted; }
+    """
+
+    BINDINGS: ClassVar[list[Any]] = [
+        Binding("escape", "request_cancel", "Cancel"),
+        Binding("q", "request_cancel", "Cancel"),
+    ]
+
+    def __init__(self, kinds: tuple[str, ...], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        #: The check's cooperative stop, set from the keyboard or quit.
+        self.cancel = threading.Event()
+        self._kinds = tuple(kinds)
+        self._total = len(self._kinds)
+        self._done = 0
+        self._current = self._kinds[0] if self._kinds else ""
+        self._cancelling = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("Checking names on the unit", id="startup-title")
+            yield Static("", id="startup-bar")
+            yield Static("", id="startup-line")
+            yield Static(
+                "one silent name list per kind · esc/q stops after this list",
+                id="startup-hint",
+                classes="hint",
+            )
+
+    def on_mount(self) -> None:
+        self._show()
+
+    def set_progress(self, kind: str, done: int, total: int) -> None:
+        """The worker's main-thread report after each list."""
+        self._current = kind
+        self._done = done
+        self._total = total
+        self._show()
+
+    def _show(self) -> None:
+        if self._cancelling:
+            line = "stopping — finishing the list in flight…"
+        else:
+            line = (
+                f"{self._current} names · {self._done}/{self._total} "
+                "kinds checked"
+            )
+        with contextlib.suppress(Exception):
+            self.query_one("#startup-bar", Static).update(
+                _startup_bar(self._done, self._total)
+            )
+            self.query_one("#startup-line", Static).update(line)
+
+    def action_request_cancel(self) -> None:
+        """Ask the worker to stop; stay mounted until it actually does."""
+        if self._cancelling:
+            return
+        self._cancelling = True
+        self.cancel.set()
+        self._show()
+
+    def on_key(self, event: Any) -> None:
+        """Stop every key the browser below would otherwise act on."""
         event.stop()
         if event.key in ("escape", "q"):
             self.action_request_cancel()
