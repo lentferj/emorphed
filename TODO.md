@@ -872,7 +872,7 @@ p.234), reads every word back, and reports verified or mismatch. `p`
 hardware result: the tool that would make it one, `tools/bench_preview.py`,
 is human-run, refuses without `--yes`, and **no agent runs it**.
 
-Open, needing a human with a unit (bench questions B1-B5 and B7-B9):
+Open, needing a human with a unit (bench questions B1-B5 and B7-B10):
 
 - **B1 — is the loaded preset audible without the Preset menu?** The manual
   warns that SysEx edits may not be heard outside it when Compare Mode is
@@ -884,13 +884,22 @@ Open, needing a human with a unit (bench questions B1-B5 and B7-B9):
 - **B3 — do edit-buffer reads include unsaved edits?** The preview assumes a
   Parameter Request returns the value a write just set, not a stored dump.
   This is the midimap scratch-read question (item 6) for the preset buffer.
-- **B4 — does parameter order matter?** The 278 words are written in record
-  order. Whether one parameter's write resets or clamps another is
-  unmeasured; a read-back disagreement would show it, but an
-  order-dependent side effect might not.
-- **B5 — what is the pacing?** The load paces writes by a guess. The bench
-  times the load and the restore; the minimum gap the unit tolerates is
-  unmeasured.
+- **B4 — does parameter order matter, and does the LCD repaint the name?**
+  The sound words (offsets 12-277) are written first and read back; only if
+  every one agrees are the twelve name words written and read back, so the
+  LCD name marks the load. Whether one parameter's write resets or clamps
+  another is unmeasured, and so is whether the unit repaints its name on a
+  Parameter Data write at all. A read-back disagreement would show a
+  clamp; an order-dependent side effect might not.
+- **B5 — what is the pacing?** The sound words are written in bursts of
+  eight with `PARAM_GAP` between bursts, and the twelve name words as one
+  final burst after the sound read-back; the reads carry no artificial gap
+  because each request waits for the previous reply. The bench times the load and
+  the restore; the minimum burst gap the unit tolerates, and whether eight
+  frames per burst is conservative or too many, are unmeasured. The
+  unit's own **Sysex Packet Delay** (master parameter 324, manual p.25,
+  default 300 units) paces its outgoing dumps and may dominate the
+  read-back time; that is not measured either.
 - **B7 — the hyperpreset current-object question.** Hyperpreset preview is
   not in v1. The deferred work must first answer which object the parameter
   range 8704-8940 edits and whether it is the currently selected
@@ -901,6 +910,12 @@ Open, needing a human with a unit (bench questions B1-B5 and B7-B9):
 - **B9 — is the 0.15 s hold audible?** The phrase's hold is transcribed from
   the sibling projects, not measured on this unit. The bench's `--play`
   answers whether the notes are heard and whether the hold is long enough.
+- **B10 — is the front-panel menu reportable?** No: the command summary
+  (p.227) has no status or panel message, Configuration Data (p.238) reports
+  counts, and Master Settings Data (pp.235-236) reports global parameters
+  and the scratch midimap. Compare Mode 326 (p.250) is the only readable
+  state that makes the Preset menu matter. A bench may confirm no
+  undocumented reply exists, but nothing here should guess one.
 
 Midimap preview (the 2048-2407 scratch map) is also not in v1: a midimap is
 not an audible object, and loading one reroutes channels. Both deferred
@@ -909,6 +924,52 @@ kinds need their own bench before they are offered.
 `a` (auto-preview) remains refused for cursor silence; item 11 is the
 revisit. The design and the page citations are in
 `docs/RESOLUTION_NOTES.md` §28.
+
+## 14. The library load mapping is synthetic
+
+**Status:** open — the flow is transcribed from rxved's load mapping and
+exercised only synthetically; no unit has been driven through the mapping
+(2026-12-14).
+
+`i` in the library now opens a two-pane mapping: the P-RAM names come from
+one Preset List Request, source rows are assigned to P-RAM `000`-`127`, the
+mapped target bodies are read, a fence names the overwrites, and the write
+goes through `presetsend.execute` (per-target safety copy, read-back,
+`PresetChange` for undo). The mapping and the fence send nothing.
+
+Open, needing a human with a unit:
+
+- **L1 — is the Preset List Request's order P-RAM first?** The screen takes
+  the first 128 names as P-RAM. The 2026-12-13 capture read the lists, but
+  the order of the flat reply across RAM, ROM and card is assumed from the
+  browser's own split; a missing card shortens the list. If the order is
+  different, the mapping's destination names are wrong even though the
+  writes are still target-checked.
+- **L2 — does the target read match the writer's safety read?** The mapping
+  reads each mapped target once at accept, and `execute` reads it again
+  before the write. A change between the two refuses via `replaces` and
+  `replaces_body`; the refusal is synthetic, and the timing of a name/body
+  change on a real unit is unobserved.
+- **L3 — the fence on hardware.** A target renamed or replaced between the
+  fence and the write should refuse the whole send before any write. The
+  check is tested synthetically; a real unit changing under the fence is
+  unobserved.
+- **L4 — the mapping UI.** The two-pane screen (`space`, `enter`, typed
+  number, `A`, `u`, `ctrl+s`) and the fence (`a`/`w`) are exercised by the
+  synthetic screen tests; no human has used them against a unit.
+- **L5 — the unassigned rows.** The mapping opens for any visible
+  selection; only assigned rows are written, and `A` fills the free slots
+  in order. A real library with more rows than slots should confirm that
+  the "left unassigned" status reads as a skip, not a silent omission.
+
+The browser's file send now reuses that mapping for a file whose
+presets come from ROM or the card: `s` offers a source region first,
+pre-assigns the whole bank when the region has 128 records or fewer
+(record *i* proposed for P-RAM slot *i*), opens a region with more
+than 128 records unassigned, and writes only assigned rows through
+the same fence. The source choice, the whole-bank pre-assignment,
+the >128 unassigned case and the mapped file send are synthetic and
+need a bench with a real multi-region dump.
 
 ---
 

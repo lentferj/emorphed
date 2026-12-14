@@ -84,18 +84,26 @@ arithmetic, not by a measurement made here.
 
 ## Sending to the unit
 
-`db-send`, and `i` in the library, write preset bodies from the library back
-to the unit's **RAM presets**. This is the one preset write the build offers,
-and it is fenced the way the midimap store is:
+`db-send` writes preset bodies from the library back to the unit's **RAM
+presets**, each row to the slot its provenance names. `db-file-send`
+(below) does the same for one file, unchanged. `s` on the main browser
+sends one file to RAM presets too, but a file whose presets are not all
+P-RAM goes by source region through the load mapping (below). All are
+fenced the way the midimap store is:
 
 - **The plan is whole-selection.** Every row must be a preset body; a row
   whose provenance is ROM or the card is refused, two rows aimed at one slot
   are refused, and an overrun past the last RAM slot is refused -- all before
   anything is read.
-- **Targets are the rows' own slots.** A row with provenance `P-RAM` slot N
-  goes to preset N (an `.sqs` label such as `FORM 1 / P-RAM` is read the
-  same way). A row with no usable slot gets the next free RAM slot in
+- **`db-send` targets the rows' own slots.** A row with provenance `P-RAM`
+  slot N goes to preset N (an `.sqs` label such as `FORM 1 / P-RAM` is read
+  the same way). A row with no usable slot gets the next free RAM slot in
   selection order; nothing is guessed past slot 127.
+- **Two rows for one slot are refused by `db-send`.** A library can hold
+  many recordings of the same source slot -- imports from several files and
+  captures all keep the slot each record came with. The CLI planner names
+  the two rows and sends nothing. In the TUI use the load mapping (`i`,
+  below), which assigns destinations explicitly.
 - **Every target is read and safety-copied before the first write**, into
   `backups/safety/pre-library-send-<random>/`; a failed read or a failed
   copy refuses the send with nothing written.
@@ -112,8 +120,8 @@ and it is fenced the way the midimap store is:
   equal, the safety copy restored, and the restored words read back equal,
   leaving RAM 0 the factory default it started as.
 
-The send writes the rows the library holds, one body at a time; there is no
-whole-bank restore and no preset export.
+The CLI `db-send` writes the rows the library holds, one body at a time;
+there is no whole-bank restore and no preset export.
 
 `db-file-send FILE` is the same send without the library step: it reads a
 `.syx`, `.sqs` or `.mid`, keeps the preset records (naming how many other
@@ -123,6 +131,92 @@ the file's presets in RAM from slot N instead, which is how a ROM-sourced
 dump is copied onto a RAM slot. Every fence above applies unchanged --
 whole-selection plan, safety copy per target, read-back, `--yes` (or
 `--dry-run`).
+
+### Sending a file from another region
+
+`s` in the main browser reads one file with the same lossless importer.
+When every preset record comes from `P-RAM` and the own-slot plan is
+valid, the existing path is used unchanged: a file picker, the whole
+plan, a confirmation naming the count and the skipped non-preset
+records, then the send progress modal, each record at its own slot
+(the app has no `--slot` spelling).
+
+Otherwise -- records from `P-ROM` and/or `P-CARD`, or a mixed file --
+`s` opens a **source choice** first: one row per source region,
+`"<REGION> — <count> preset(s)"`, in first-appearance order, chosen
+from a modal list. The choice itself reads nothing from the unit and
+writes nothing. Each source row then shows its provenance as
+`"<REGION> <number:03d>"` (for example `P-ROM 000`, `P-CARD 000`) --
+the display number within its own region, never a P-RAM destination
+and never a program change.
+
+After the choice, the chosen region's preset records are mapped onto
+P-RAM with the same load mapping `i` uses (below): P-RAM names first
+(one Preset List Request; a failed or shorter-than-128 list opens no
+mapping), then the two-pane mapping screen, then only the mapped
+target bodies are read, then the arm-then-fire fence (`a`, then `w`),
+then `emu.presetsend.execute` -- per-target read, safety copy, write,
+read-back, `PresetChange` for `z`. The mapping opens with the whole
+source bank already proposed when the region has 128 records or
+fewer: record *i* of the group is proposed for P-RAM slot *i*. The
+user can unassign (`u`), reassign, or accept. A source region with
+more than 128 records opens with nothing assigned and the user must
+map a subset; `A` fills the free slots in order and leaves the rest
+unassigned. Only assigned rows are written.
+
+The gate is checked before the file picker, before the source choice,
+before the target read and again at the fence. `P-ROM` and `P-CARD`
+are still never destinations: a record copied from them lands in a
+P-RAM slot the user assigned. `morphcli db-file-send` is unchanged --
+own-slot placement, refusal of `P-ROM`/`P-CARD` provenance, and
+`--slot N` placing the file's presets in P-RAM from N. This whole
+path is transcribed and exercised synthetically; the only hardware
+evidence for a preset write remains the one-slot send of 2026-12-13
+(TODO item 14).
+
+### Loading through the mapping (`i`)
+
+`i` in the library does not write anything itself. It opens a **load
+mapping** for the visible preset rows:
+
+1. **Names first, one request.** The P-RAM names are read with one Preset
+   List Request -- the instrument's whole list in one silent exchange --
+   and the screen shows the 128 destination slots with their current names.
+   If that list cannot be read (or is shorter than 128), the mapping does
+   not open and nothing is loaded.
+2. **Assign.** The source pane lists every visible row with its target and
+   state; the destination pane lists P-RAM `000`-`127` with the current
+   name. `space` gives the highlighted row the lowest free slot, `enter` in
+   the destination pane gives it the highlighted slot, typing a number and
+   `enter` sets it directly, `u` unassigns, `A` assigns every unassigned row
+   in order, `tab` switches panes and `ctrl+s` accepts. The destination pane
+   follows the source cursor to its slot. A row mapped onto a slot whose
+   current name looks like a real program reads **overwrite** in bold red;
+   an empty or `INIT ...` name reads **write**. The state is name-based
+   here; the exact body is checked in step 3. The mapping opens for every
+   visible row; only **assigned** rows are written. `A` fills the free
+   slots in order and leaves any rows past 128 unassigned, and `ctrl+s`
+   accepts once at least one row is assigned and no step is refused.
+3. **Read the mapped targets.** On accept, only the assigned destination
+   slots are read (silently, in a progress modal). A body identical to the
+   source is marked `identical` and skipped; a slot whose current name
+   changed since the name list shows the actual name. A failed, cancelled
+   or incomplete target read refuses the whole load: nothing is written.
+4. **The fence.** If any step remains to write, a second modal names every
+   destination slot and the program it will replace, and counts the real
+   programs that will be lost. `a` arms, `w` loads; opening or arming sends
+   nothing, and any other key disarms. `esc`/`q` cancels.
+5. **Write, read back, undo.** The writes go through the same
+   :func:`emu.presetsend.execute` path as every other send: each target is
+   read and safety-copied first, written, and read back; only agreement is
+   reported and leaves a `PresetChange` for `z`/`Z`. The writer also checks
+   that the target still holds the name and body the fence showed; a change
+   since then refuses the whole send before any write.
+
+The mapping's destination names come from the **name list**, not a 128-preset
+dump; the exact bodies are read only for the slots the mapping actually
+targets. That is the one place emorphed's protocol is cheaper than a whole-bank
+snapshot: names are free, bodies are not.
 
 ## Previewing
 
@@ -138,16 +232,33 @@ sent.
   acknowledgement, so the unit's read-back is the only evidence accepted.
   A preview whose read-back agrees is **verified**; a differing word is a
   **mismatch**, named by offset.
+- **The name is written last.** A record's first twelve words are its name
+  (the layout on p.229 starts with it). The load writes the sound words
+  (offsets 12-277), reads them back, and -- only when every one agrees --
+  writes the name and reads it back. The name on the unit's own display is
+  therefore the completion marker a user watching the LCD sees; whether the
+  Morpheus repaints that name on a Parameter Data write is unmeasured (TODO
+  item 12, B4). A load whose sound read-back disagreed is not renamed.
 - **Presets only in this iteration.** Hyperpreset preview (parameters
   8704-8940) and midimap preview (the 2048-2407 scratch map) are refused
   with a sentence. The midimap is a special case: it is not an audible
   object -- loading it reroutes channels -- so it is deferred with the
   hyperpreset rather than previewed.
 - **The cost.** One preview is **278 parameter writes**, which get no
-  reply, **plus 278 reads**, each a round trip. The pacing constant between
-  writes is a guess pending the bench; the interface does not present it as
-  a measurement. A unit that does not answer is found by one timeout: the
+  reply, **plus 278 reads**, each a round trip. The reads carry **no
+  artificial gap**: the next Parameter Request is sent only after the
+  previous answer, so the reply is the pacing. The sound writes go in bursts
+  of eight with the old gap between bursts, and the twelve name words are
+  one final burst after the sound read-back; both the gap and the burst
+  size are guesses pending the bench, and the interface does not present
+  them as measurements. A unit that does not answer is found by one timeout: the
   reads start with a single parameter and stop at the first silent batch.
+- **The exchange is modal.** `l` opens a progress dialog that owns the
+  keyboard -- every key is stopped, so a second `l` or a cursor move cannot
+  reach the screen underneath. It names the phase (snapshot, writing,
+  reading back, writing the name, reading the name) and the word count;
+  `esc`/`q` ask the worker to stop after the word in flight. A locked gate
+  still refuses before the dialog opens.
 - **Snapshot and restore.** Before the first preview of a session, the
   whole edit buffer is read and its words are written into
   `backups/safety/pre-library-preview-*`. A failed snapshot or a failed
@@ -171,10 +282,14 @@ sent.
   happened; a failed audition is a note on a verified load, not a failure.
 - **`a` (auto-preview) stays refused.** It would send MIDI on cursor
   movement, which the cursor-silence contract forbids. See TODO item 11.
-- **Compare Mode.** Master parameter **326** (manual p.250) is read once;
-  when it is On, a verified verdict carries the warning that SysEx edits
-  may not be heard outside the Preset menu. The read is advisory: a refused
-  read is treated as "off".
+- **Compare Mode, and the menu that cannot be read.** Master parameter
+  **326** (manual p.250) is read once per session, before the snapshot. When
+  it is On, the popup says that SysEx edits are heard only while the Preset
+  menu is enabled (manual p.26). The unit reports **no** front-panel menu:
+  the command summary (p.227) lists requests for data, configuration,
+  names, effects and filters -- nothing that says which screen the display
+  is showing. The interface says exactly that rather than claiming to know.
+  The read is advisory: a refused read is treated as "off".
 - **Unverified on hardware.** The preview is transcribed from the manual and
   exercised by synthetic tests. The bench tool `tools/bench_preview.py`
   (human-run; refuses without `--yes`) takes a snapshot, loads one record,
@@ -243,10 +358,17 @@ mistake refused before MIDI or a library write.
 `L` opens the library on the region selected in the left pane. `I` imports
 through a keyboard file picker, `c` captures, `D` reports/cleans duplicates,
 `E` erases a row. Search, ratings, tags, notes and favourites are the shared
-screen's. `i` sends the visible rows to the unit's RAM presets behind the
-gate, a confirmation, a safety copy and a read-back (above); `l` previews
-the preset row under the cursor in the edit buffer (above), and `p` toggles
-auto-play so a verified load is auditioned. `a` (auto-preview) stays refused
+screen's. `i` opens the **load mapping** for the visible preset rows (above):
+assign source rows to P-RAM slots, accept with `ctrl+s`, then arm and fire
+the fence with `a`/`w`. The mapping reads the destination names first and
+the mapped target bodies second; it writes nothing until the fence.
+`l` previews the preset row under the cursor in the edit buffer behind a
+progress modal (above), and `p` toggles auto-play so a verified load is
+auditioned. The
+main browser's `s` sends one file to the RAM presets -- own-slot for
+an all-P-RAM file, otherwise by source region through the load
+mapping (above) -- with the same confirmation, safety copy and
+read-back. `a` (auto-preview) stays refused
 because it would send MIDI on cursor movement, against the cursor-silence
 contract (TODO item 11).
 

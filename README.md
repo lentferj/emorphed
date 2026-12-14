@@ -214,6 +214,12 @@ tags, notes, search, device info. Morpheus-specific:
   Change reaches a hyperpreset, sent with bank 2 (RAM) or bank 4 (card). A
   midimap is refused with a plain sentence: no Program Change reaches a
   midimap at all, it is made current over System Exclusive.
+- **PC / Bank Select on the row.** Each slot row carries `PC`, `LSB` and
+  `MSB`: the program number, the measured Bank Select (CC32) value and the
+  controller-0 byte the sequence holds at zero. `PC` is only the program
+  number under the default Program Map, and the detail line beneath says so.
+  A midimap has none of the three and shows blanks — never an invented
+  number.
 
 ![Hyperpreset kind view](docs/screenshots/kind-hyper.png)
 
@@ -232,16 +238,27 @@ tags, notes, search, device info. Morpheus-specific:
 ![Rating filter screen](docs/screenshots/rating-filter.png)
 
 - **A patch library.** `L` opens a computer-side library of native preset,
-  hyperpreset and midimap records in SQLite. `I` imports raw SysEx or `.sqs`
-  files through a keyboard picker, `c` silently reads the region that was
+  hyperpreset and midimap records in SQLite. `I` imports raw SysEx, `.sqs` or
+  `.mid` files through a keyboard picker, `c` silently reads the region that was
   selected when the library opened, `D` reports or cleans duplicate groups,
   and `E` erases a row. Ratings, tags, notes and favourites there are a
-  copy made at capture time, not a link to the slot store. `i` sends the
-  visible preset rows back to the unit's RAM presets, behind the write gate,
-  a safety copy and a read-back (see below); `l` previews a preset in the
-  unit's edit buffer and reads it back, and `p` toggles auto-play to audition
-  a verified load. `a` (auto-preview) stays refused: it would send MIDI on
-  cursor movement. See [`docs/LIBRARY.md`](docs/LIBRARY.md).
+  copy made at capture time, not a link to the slot store. `i` opens the
+  **load mapping** for the visible preset rows: assign each row to a P-RAM
+  slot (`space` next free, `enter` in the destination pane, a typed number,
+  `A` all, `ctrl+s` accept), then arm and fire the fence with `a`/`w`. The
+  mapping names what each slot currently holds, marks an overwrite of a real
+  program, skips bodies that are already identical, and the write is still
+  safety-copied and read back per target; `z` undoes. Only assigned rows are
+  written — `A` fills the 128 slots and leaves the rest unassigned. `s` in
+  the main browser reads a file and sends it to P-RAM: when its presets
+  come from ROM or the card it offers a **source region** first and then
+  this same load mapping, and only assigned rows are written; CLI
+  `db-file-send` keeps own-slot placement. `l`
+  previews a preset in the unit's edit buffer and reads it back behind a
+  progress dialog (the name is written last, so the LCD marks the load), and
+  `p` toggles auto-play to audition a verified load. `a` (auto-preview) stays
+  refused: it would send MIDI on cursor movement. See
+  [`docs/LIBRARY.md`](docs/LIBRARY.md).
 - **Undo.** `z` reverses the last favourites/rating/tags/notes change, `Z` all
   of them, restoring previous values. The undo log is the favourites store's
   log, not a separate buffer. A whole-map write -- a store (`s`) or a reset
@@ -341,11 +358,12 @@ A channel's selected preset is shown by name (`003 - Pad:BallHyvs`); `+`/`-` on 
 
 Keys (full set): arrows move (never sends anything); tab switches pane; `⏎`
 select on the unit (presets and hyperpresets; a midimap is made current
-over SysEx, behind a confirmation); `r` read names; `m` midimap edit;
-`w` write gate; `/` search; `[`/`]`/`c` channel; `d` device ID; `f`
-favourite; `v` favourites view; `t`/`n` tags/note; `*` rating; `V` rating
-filter; `z`/`Z` undo; `k` kind view; `L` sysex library (`l` preview,
-`p` auto-play); `S` scan; `i` device info; `?` help; `q` quit.
+over SysEx, behind a confirmation); `r` read names; `s` send a file to
+the RAM presets; `m` midimap edit; `w` write gate; `/` search; `[`/`]`/`c`
+channel; `d` device ID; `f` favourite; `v` favourites view; `t`/`n`
+tags/note; `*` rating; `V` rating filter; `z`/`Z` undo; `k` kind view; `L`
+sysex library (`l` preview, `p` auto-play); `S` scan; `i` device info; `?`
+help; `q` quit.
 
 ![Search screen](docs/screenshots/search.png)
 
@@ -422,11 +440,15 @@ was settled separately, by the human-attended
 
 ## Honest limits
 
-- **Presets are written only by the two sends.** `db-send` / `i` sends
-  library rows, and `db-file-send` sends the presets in one file, to
-  **RAM** presets one body at a time, behind the gate, a per-slot safety
-  copy and a read-back; a disagreement is a failure and is not logged for
-  undo. `P-ROM` and `P-CARD` are not targets, `select` and
+- **Presets are written only by the two sends.** `db-send` sends library
+  rows to their own slots, the library's `i` opens the mapping that assigns
+  them to P-RAM slots explicitly, CLI `db-file-send` keeps own-slot
+  placement for one file, and `s` in the browser sends one file to **RAM**
+  presets -- own-slot when every preset is P-RAM, otherwise by source
+  region and then that mapping, with only assigned rows written -- one
+  body at a time, behind the gate, a per-slot safety copy and a read-back;
+  a disagreement is a failure and is not logged for undo. `P-ROM` and
+  `P-CARD` are not targets, `select` and
   the preview audition are the two sound-makers, and there is no whole-bank
   restore or export. Midimap *parameters* can also be written, only behind
   the gate, after a backup and with a read-back (TODO item 6).

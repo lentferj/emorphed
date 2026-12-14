@@ -1025,3 +1025,169 @@ written in.
 during development, and the importer and CLI tests build their files byte by
 byte; no unit was driven. The file send reuses the path proved on one slot on
 2026-12-13, but a multi-slot sweep is TODO item 13.
+
+## 30. The preview's finish marker, its modal, and the menu that cannot be read (2026-12-14)
+
+**Source: the Morpheus Operation Manual pp.26, 227, 229, 234 and 250; the
+preview code as it stood after §28.**
+
+**Can the host ask which menu the unit is showing?** No documented command
+does. The Command Summary (p.227) is requests and data for presets,
+parameters, tuning tables, program maps, master settings, version,
+configuration, instrument/filter/effect lists, names, hyperpresets and
+midimaps. Configuration Data (p.238) reports counts; Master Settings Data
+(pp.235-236) reports global parameters and the scratch midimap. None
+carries the display or menu. Compare Mode is master parameter 326 (p.250),
+and p.26 says edits "will not be heard except when the Preset menu is
+enabled" when it is On -- but the menu itself is unreadable. The interface
+therefore says that it cannot check, rather than presenting a guess as the
+live menu. TODO item 12's B10 records the same finding for the bench.
+
+**The name is the finish marker.** A record's name is its first twelve
+words; p.229's layout starts with it. The load now writes offsets 12-277
+first and reads them back, then -- only if every sound word agreed -- writes
+the name and reads it back. A user watching the LCD sees the name change at
+the end of the load. The read-back of the name is twelve small frames after
+the last character, not another full sweep. A load whose sound read-back
+disagreed is not renamed, so the LCD does not claim a load the unit did not
+take. Whether the Morpheus repaints its name on a Parameter Data write is
+unmeasured; that is B4.
+
+**The transfer is modal.** The preview runs in the application's worker, and
+the worker now reports a phase and a word count on the main thread. A
+`PreviewProgressScreen` owns the keyboard for the exchange: every key is
+stopped, so a second `l` or a cursor move cannot reach the library beneath
+it. `esc`/`q` set the worker's own cancel event; the snapshot refuses with
+"nothing was written" and the load reports the prefix it sent and read back.
+The Compare caveat is read **before** the snapshot and put in the dialog, so
+it is visible during the transfer rather than only in the verdict.
+
+**The speed.** The reads were sleeping `PARAM_GAP` between one Parameter
+Request and the next, but the next request was already waiting for the
+previous reply; the sleep only added latency. The bridge now sends each
+request as soon as the previous answer arrives, with no extra gap. Writes
+still need pacing, so they go in bursts of eight with `PARAM_GAP` between
+bursts: eight twelve-byte Parameter Data frames are 96 bytes, inside the
+566-byte Preset Data frame the unit already receives without an inter-byte
+pause (p.229). The read-back remains the evidence; a dropped frame shows as
+a mismatch. Both numbers are still the old guess and stay labelled as one
+(B5) -- the 2026-12-13 bench measured a gap sweep for *preset reads*, not
+for parameter writes.
+
+**PC / LSB / MSB, and `s` in the browser.** The slot table now carries
+`PC`, `LSB` and `MSB` beside the index. `PC` is `Slot.program_change`, the
+program number only under the default Program Map; the detail line says so.
+`LSB` is the measured Bank Select table (`emu/banks.py`), and `MSB` is the
+controller-0 byte the sequence holds at zero. A midimap has none of them and
+shows blanks. The main browser's `s` sends one file through
+the same plan, confirmation, safety copy and read-back as `db-file-send`;
+the library screen keeps `s` as its sort key, so the two cannot collide.
+
+**Evidence status: synthetic.** Every path above is exercised by the
+synthetic tests; `tools/bench_preview.py` is still unrun and no agent may
+run it. The name repaint, the burst tolerance, the packet delay's effect on
+read-back time and the menu question are all TODO item 12.
+
+## 31. The library load mapping: names first, bodies only for targets (2026-12-14)
+
+**Source: rxved's load mapping (`0ac6c44`, `e538909`, `dfe9ece`, `32610c3`,
+`d13e4e2`, `09952c2`), the Morpheus manual pp.227/229/234/250, and the
+existing `emu.presetsend`.**
+
+**The flow.** `i` in the library no longer plans own-slot targets. It reads
+the P-RAM names first -- one Preset List Request, the instrument's whole
+list in one silent exchange (p.227) -- and opens a two-pane mapping: source
+rows on the left (`#`, `name`, `target`, `state`), P-RAM `000`-`127` on the
+right with their current names. The state is name-based: `overwrite` in bold
+red for a slot holding a real program, `write` for empty or `INIT ...`,
+`refused` for a bad body, an out-of-range slot or a duplicate assignment.
+This is a warning, not the safety decision.
+
+**Why names first, bodies later.** A whole P-RAM body snapshot is 128
+566-byte dumps; the names are one reply. The mapping needs names to show
+what each slot holds, but only the assigned slots need bodies -- for the
+identical check and the fence's exact `replaces`. So the target bodies are
+read after `ctrl+s`, only for the mapped slots. A failed, cancelled or
+incomplete target read refuses the whole load; an identical body is skipped.
+The mapping opens for every visible row; only assigned rows are written.
+`A` fills the free slots in order and leaves any rows past 128 unassigned,
+so a large library can be cherry-picked without pre-filtering.
+
+**The fence and the write.** The fence names every destination and the
+program it replaces, counts the real programs that will be lost, and uses
+arm-then-fire (`a`, then `w`); opening and arming send nothing, and a stray
+key disarms. The write is the existing `presetsend.execute`: each target is
+read and safety-copied first, written, and read back; only agreement is
+reported and leaves a `PresetChange` for `z`/`Z`. The target carries the
+name and body the fence showed; `execute`'s safety read compares both, so a
+slot changed on the unit since the fence refuses the whole send before any
+write. That is rxved's re-plan-under-the-fence property, kept without a
+second full plan.
+
+**The CLI is unchanged.** `db-send` still plans each row to its own
+provenance slot and refuses duplicate targets; `db-file-send` and the main
+browser's `s` still send one file. The mapping is the TUI's explicit way to
+place many rows that share a source slot.
+
+**Evidence status: synthetic.** The mapping, the names, the target read, the
+fence and the change check are covered by synthetic tests; the only
+hardware evidence for a preset write remains the one-slot send of
+2026-12-13. The flow's bench questions are TODO item 14.
+
+## 32. A file from another region is mapped, not refused
+
+**Source: a user's own multi-region dump, read offline.**
+
+**The observation.** One `.syx` file held **384 preset records**: 128
+from `P-RAM`, 128 from `P-ROM` and 128 from `P-CARD`, in that order,
+with no reader issues. `emu/importer.py` reads such a file losslessly
+and each preset record carries the source region it came from, in
+first-appearance order. Only counts are recorded here; no preset,
+instrument or file name is.
+
+**The failure.** Own-slot planning refused the file at its first
+`P-ROM` record, because `P-ROM` and `P-CARD` are not destinations.
+Forcing a start slot instead overran P-RAM: 384 records placed from
+any start pass slot 127. Neither spelling could send what the file
+actually held.
+
+**The decision.** The browser's `s` keeps the existing own-slot
+confirmation path when every preset record is `P-RAM` and the plan
+is valid. Otherwise it opens a **source choice** first -- one row
+per source region, `"<REGION> — <count> preset(s)"`, in
+first-appearance order, from a modal list; the choice reads nothing
+from the unit and writes nothing. The chosen region's records then
+go through the existing P-RAM load mapping (§31): P-RAM names first
+(one Preset List Request; a failed or shorter-than-128 list opens no
+mapping), the two-pane mapping screen, only the mapped target
+bodies read, the arm-then-fire fence (`a`, then `w`), and
+`emu.presetsend.execute` -- per-target read, safety copy, write,
+read-back, `PresetChange` for `z`. Source rows show their
+provenance as `"<REGION> <number:03d>"` (for example `P-ROM 000`,
+`P-CARD 000`): the display number within its own region, never a
+P-RAM destination and never a program change. The gate is checked
+before the file picker, before the source choice, before the target
+read and again at the fence. `morphcli db-file-send` is unchanged:
+own-slot placement, refusal of `P-ROM`/`P-CARD` provenance, and
+`--slot N` placing the file's presets in P-RAM from N. ROM and card
+are provenance, never destinations; a copied record lands in a
+P-RAM slot the user assigned. No new protocol message, no card
+write, no select, no audition, and no hyperpreset or midimap write
+follows from this.
+
+**Why the pre-assignment stops at 128.** The mapping opens with the
+whole source bank already proposed when the region has 128 records
+or fewer: record *i* of the group is proposed for P-RAM slot *i*,
+and the user can unassign (`u`), reassign, or accept. A region with
+more than 128 records opens with nothing assigned; the user maps a
+subset, `A` fills the free slots in order, and only assigned rows
+are written. Capping the proposal at the 128 slots P-RAM actually
+has means the mapping never silently truncates a bank: what is not
+assigned is visibly unassigned, not dropped.
+
+**Evidence status: synthetic, bench open.** The source choice, the
+whole-bank pre-assignment, the >128 unassigned case and the mapped
+file send are transcribed and exercised synthetically; no unit has
+been driven through them. The only hardware evidence for a preset
+write remains the one-slot send of 2026-12-13. The bench questions
+are TODO item 14.

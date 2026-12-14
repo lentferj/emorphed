@@ -42,7 +42,8 @@ This is the fact that shapes everything:
    what SysEx addresses — and exposes `program_change` as a documented
    assumption, true only while the default Program Map is in force. A preset
    index and a program change are different numbers and nothing converts
-   between them silently.
+   between them silently. The slot table's `PC` column and the detail line
+   below it carry the same assumption; the detail line is where it is said.
 2. **A 14-bit value is low seven first.** `messages.pack14`/`unpack14` are
    the only places this happens. A pair read the wrong way round is a
    plausible number that nothing downstream can reject.
@@ -200,9 +201,11 @@ read-back is the only proof accepted.
   not writable; `bridge.send_preset` refuses any other region before a
   byte is sent, and the planner refuses a selection that contains one.
   Whether the unit would accept a card write is unmeasured (TODO item 10).
-- **Plan the whole selection first.** A non-preset row, an unwritable row,
-  two rows aimed at one slot, or an overrun past slot 127 refuses the
-  selection before any read or write. Nothing is half-sent.
+- **Plan the whole selection first.** For `db-send`, a non-preset row, an
+  unwritable row, two rows aimed at one slot, or an overrun past slot 127
+  refuses the selection before any read or write. Nothing is half-sent.
+  The TUI's `i` is the explicit mapping below instead of own-slot
+  placement.
 - **Read and safety-copy every target before the first write.** The words
   each slot holds are read and saved into
   `backups/safety/pre-library-send-*`; a failed read or a failed copy
@@ -221,7 +224,45 @@ read-back is the only proof accepted.
   memory so the flow is testable; it opens no port.
 
 There is still no whole-bank restore and no preset *export* command. The
-send writes the rows the library holds, one body at a time.
+CLI `db-send` writes the rows the library holds, one body at a time.
+`morphcli db-file-send` is unchanged -- own-slot placement, refusal of
+`P-ROM`/`P-CARD` provenance, `--slot N` placing the file's presets in
+P-RAM from N -- under the same fence: the file is read and the whole
+selection planned before the confirmation, and every target is still
+read, safety-copied and read back. The browser's `s` uses that fence
+unchanged when every preset record is P-RAM and the own-slot plan is
+valid. Otherwise -- records from `P-ROM` and/or `P-CARD`, or mixed --
+`s` names a **source region** first (one modal row per region), then
+reuses the library `i` load mapping for that region's records, with
+only assigned rows written. The gate is checked before the file
+picker, before the source choice, before the target read and again
+at the fence; `P-ROM` and `P-CARD` are never destinations.
+
+**The library's `i` is a load mapping.** It writes nothing itself: it reads
+the P-RAM names with one Preset List Request (a failed or shorter-than-128
+list opens no mapping), then a two-pane screen maps the visible preset rows
+onto P-RAM `000`-`127`. The mapping opens for every visible row; only
+**assigned** rows are written. `A` fills the free slots in order and leaves
+any rows past 128 unassigned, and at least one row must be assigned before
+`ctrl+s` accepts. The state column is name-based (`overwrite` for a real
+program, `write` for empty/`INIT`, `refused` for a bad body, slot or
+duplicate); it is a warning, not the safety decision. On accept, only the
+mapped target bodies are read; a failed, cancelled or incomplete read
+refuses the whole load, and an identical body is skipped. The fence then
+names every destination and the program it replaces, with `a` arm and `w`
+fire; opening or arming sends nothing, and a stray key disarms. The write is
+the same per-target `presetsend.execute` (safety copy, read-back,
+`PresetChange` for `z`). The target also carries the name and body the fence
+showed; a change on the unit since then refuses the whole send before any
+write. The browser's `s` reuses this mapping when a file's presets are
+not all P-RAM, after a source region choice: a region of 128 records
+or fewer opens with the whole bank proposed (record *i* for P-RAM
+slot *i*, unassignable with `u`), a larger region opens unassigned,
+and only assigned rows are written -- through the same fence, gate
+checks, safety copy and read-back. Source rows show their provenance
+as `"<REGION> <number:03d>"` (for example `P-ROM 000`, `P-CARD 000`):
+the display number within its own region, never a P-RAM destination
+and never a program change.
 
 ## Previews are fenced (library preview, presets only)
 
@@ -244,6 +285,18 @@ may be called verified or confirmed on hardware.
   read-back is reported as verified; a mismatch is reported, not hidden.
   Parameter Data carries no acknowledgement, so the read-back is the only
   evidence accepted.
+- **The name is written last.** A record's first twelve words are its name
+  (p.229's layout starts with it). The load writes the sound words
+  (offsets 12-277), reads them back, and only when every one agrees writes
+  the name and reads it back. The LCD name is therefore the completion
+  marker a user watches. Whether the unit repaints the name on a Parameter
+  Data write is unmeasured (TODO item 12, B4); a load whose sound read-back
+  disagreed is not renamed at all.
+- **The exchange is modal.** `l` opens a progress dialog that stops every
+  key, so a second `l` or a cursor move cannot reach the library underneath.
+  `esc`/`q` cancel between words; the dialog stays until the worker stops.
+  The snapshot refuses on cancel and the load reports its partial prefix,
+  both read back where they were written.
 - **The restore is on close, and behind the gate.** The session restores
   the snapshot when the library closes. The restore writes 278 parameters,
   so a locked gate refuses it -- the status says the buffer was **not**
@@ -276,13 +329,21 @@ may be called verified or confirmed on hardware.
 - **`a` (auto-preview) stays refused.** It would send MIDI on cursor
   movement, against the cursor-silence contract. TODO item 11 is the
   revisit.
-- **Compare Mode is advisory.** Master parameter 326 (manual p.250) is
-  read once; when On, a verified verdict carries the warning that SysEx
-  edits may not be heard outside the Preset menu. A refused read is treated
-  as "off" and changes no evidence.
+- **Compare Mode is advisory, and the menu cannot be read.** Master
+  parameter 326 (manual p.250) is read once, **before** the snapshot; when
+  On, the popup says SysEx edits are heard only while the Preset menu is
+  enabled (manual p.26). The unit has **no** documented command that
+  reports which menu its display is showing -- p.227's command summary is
+  requests for data, configuration, names, effects and filters -- so the
+  interface says that it cannot check, rather than claiming to know. A
+  refused read is treated as "off" and changes no evidence.
 - **The cost is stated.** One preview is 278 parameter writes, which get no
-  reply, plus 278 reads, each a round trip. The pacing between writes is a
-  guess pending the bench.
+  reply, plus 278 reads, each a round trip. The reads carry no artificial
+  gap: the next request waits for the previous answer, so the reply is the
+  pacing. The sound writes go in bursts of eight with `PARAM_GAP` between
+  bursts; the twelve name words are one final burst after the sound
+  read-back. Both the gap and the burst size are guesses pending the bench
+  (TODO item 12, B5).
 
 ## E-mu's content is not ours to redistribute
 
