@@ -862,6 +862,28 @@ def test_repeated_runs_do_not_overwrite_earlier_backup(
         assert list(restored[0].words) == _ORIGINAL
 
 
+def test_identical_replacement_refuses_before_backup_and_writes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    backup_dir = _backup_dir(tmp_path)
+    sent, events, bridges = _install_tracked_bridge(
+        monkeypatch,
+        backup_dir=backup_dir,
+        initial_words=list(_WORDS),
+    )
+    assert bench.main(_argv(tmp_path)) == 1
+    out = capsys.readouterr().out
+    assert sent == []
+    assert events == [("read", 1), ("close",)]
+    assert bridges[0].closed is True
+    assert "identical" in out
+    assert "nothing was written" in out
+    assert "VERDICT: PASS" not in out
+    assert _backup_files(backup_dir) == []
+
+
 def test_short_original_refuses_before_backup_and_writes(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

@@ -342,6 +342,13 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901, PLR0912, PLR0915
         if words is None:
             print("(1) read returned no words; nothing was written")
             return 1
+        if list(replacement) == list(words):
+            print(
+                f"(1) the replacement is identical to what H-RAM "
+                f"{index:03d} already holds; a write would prove "
+                "nothing; nothing was written"
+            )
+            return 1
         print(f"(1) read hyperpreset: {len(words)} words")
         name = emu_messages.decode_name(
             words[: emu_messages.NAME_CHARS]
