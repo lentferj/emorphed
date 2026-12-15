@@ -35,6 +35,7 @@ from emorphed.app import (
     VIEW_ALL_FAVOURITES,
     VIEW_BANK_FAVOURITES,
     EmorphedApp,
+    HyperpresetChange,
     MidimapChange,
     PresetChange,
 )
@@ -44,6 +45,7 @@ from emorphed.scan import ScanScreen
 from emorphed.screens import (
     KEY_HINTS,
     DeviceBackupScreen,
+    HyperSendProgressScreen,
     KeyHints,
     MidimapPickerScreen,
     MultiSelectScreen,
@@ -747,6 +749,133 @@ class TestUndoPins:
             assert app._changes == []
         finally:
             store.close()
+
+
+class TestHyperpresetUndo:
+    """One hyperpreset undo, synthetic: no port and no hardware claim."""
+
+    def test_a_hyper_write_is_an_undo_item(
+        self, app: EmorphedApp, device: DemoDevice
+    ) -> None:
+        original = tuple(device.read_hyperpreset(3))
+        change = HyperpresetChange(3, original)
+        # The write path pushes one of these per agreed hyperpreset write;
+        # the record carries the SysEx index and the 237 prior words.
+        app._push_change(change)
+        assert app._changes == [change]
+        assert next(iter(app._undo_log)).label == "hyperpreset"
+
+    async def test_z_restores_the_words_with_a_fresh_safety_copy(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        original = tuple(device.read_hyperpreset(3))
+        changed = [(word + 1) & 0x3FFF for word in original]
+        device.send_hyperpreset(3, changed)
+        assert device.read_hyperpreset(3) == changed
+        app._gate.toggle()
+        app._push_change(HyperpresetChange(3, original))
+        said = _capture(app)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await app.action_undo()
+            await _settle(app, pilot)
+            await pilot.pause()
+        assert device.read_hyperpreset(3) == list(original)
+        assert device.hyperpreset_writes[-1] == (3, list(original))
+        copies = list(Path(tmp_path).rglob("H-RAM-003*.json"))
+        assert copies, "the undo must take a fresh copy of the target slot"
+        assert app._changes == []
+        assert any("undid 1 hyperpreset" in m for m, _ in said), said
+        assert any("restored hyperpreset 003" in m for m, _ in said), said
+
+    async def test_a_disagreeing_read_back_keeps_the_record(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        index = 4
+        original = tuple(device.read_hyperpreset(index))
+        real_read = device.read_hyperpreset
+
+        def disagreeing(
+            slot: int, *, timeout: float | None = None
+        ) -> list[int]:
+            words = real_read(slot, timeout=timeout)
+            if slot == index and device.hyperpreset_writes:
+                return [word ^ 1 for word in words]
+            return words
+
+        device.read_hyperpreset = disagreeing  # type: ignore[assignment]
+        app._gate.toggle()
+        app._push_change(HyperpresetChange(index, original))
+        said = _capture(app)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await app.action_undo()
+            await _settle(app, pilot)
+            await pilot.pause()
+        assert len(app._changes) == 1
+        assert isinstance(app._changes[0], HyperpresetChange)
+        assert device.hyperpreset_writes  # the write was attempted
+        assert not any("restored hyperpreset" in m for m, _ in said), said
+        assert any("could not be applied" in m for m, _ in said), said
+
+    async def test_a_silent_write_keeps_the_record(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        index = 5
+        original = tuple(device.read_hyperpreset(index))
+
+        def silent(index: int, words: Any, *, timeout: Any = None) -> None:
+            raise TimeoutError("no answer from the unit")
+
+        device.send_hyperpreset = silent  # type: ignore[method-assign]
+        app._gate.toggle()
+        app._push_change(HyperpresetChange(index, original))
+        said = _capture(app)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await app.action_undo()
+            await _settle(app, pilot)
+            await pilot.pause()
+        assert len(app._changes) == 1
+        assert not any("restored hyperpreset" in m for m, _ in said), said
+        assert any("uncertain" in m for m, _ in said), said
+
+    async def test_a_locked_gate_sends_nothing(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        index = 6
+        original = tuple(device.read_hyperpreset(index))
+        app._push_change(HyperpresetChange(index, original))
+        said = _capture(app)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await app.action_undo()
+            await _settle(app, pilot)
+            await pilot.pause()
+        assert device.hyperpreset_writes == []
+        assert len(app._changes) == 1
+        assert any(refused for _, refused in said), said
+        assert not any("restored hyperpreset" in m for m, _ in said), said
 
 
 class TestRatingFilterPins:
@@ -2806,6 +2935,149 @@ class TestRestoreFromBackup:
             assert device.read_preset(4) == messages.from_words(first)
             assert device.read_preset(5) == messages.from_words(second)
 
+    def _save_midimap_bundle(
+        self,
+        tmp_path: Path,
+        device: DemoDevice,
+        region: str,
+        number: int,
+        words: list[int],
+    ) -> Path:
+        path = tmp_path / f"device-{region}-{number:03d}.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    region,
+                    number,
+                    banks.Kind.MIDIMAP,
+                    messages.to_words(words),
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        return path
+
+    async def _open_single_midimap_confirmation(
+        self, pilot: Pilot[None], app: EmorphedApp, path: Path
+    ) -> str:
+        """Pick one slot in a device bundle; return the confirm prompt."""
+        await pilot.pause()
+        app._send_file_picked(str(path))
+        await pilot.pause()
+        assert isinstance(app.screen, MultiSelectScreen)
+        await pilot.press("i")
+        await pilot.pause()
+        assert isinstance(app.screen, MultiSelectScreen)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmScreen)
+        return str(cast(Any, app.screen).prompt_text)
+
+    async def test_s_single_midimap_confirms_before_writing(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        words = self._midimap_words("Single Map")
+        path = self._save_midimap_bundle(tmp_path, device, "M-RAM", 4, words)
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            reads_before = list(device.midimap_reads)
+            stores_before = list(device.midimap_stores)
+            prompt = await self._open_single_midimap_confirmation(
+                pilot, app, path
+            )
+            assert "Restore midimap M04" in prompt
+            assert "Single Map" in prompt
+            assert "erases" in prompt
+            # Nothing is read from or written to the unit before confirming.
+            assert device.midimap_reads == reads_before
+            assert device.midimap_stores == stores_before
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "restored M04" in str(status.render()):
+                    break
+            assert "restored M04" in str(status.render())
+            assert device.midimap_stores == [*stores_before, (4, words)]
+            new_reads = device.midimap_reads[len(reads_before) :]
+            assert new_reads and set(new_reads) == {4}
+            assert list(tmp_path.glob("midimap_*.json"))
+            assert any(isinstance(c, MidimapChange) for c in app._changes)
+            assert device.read_midimap(4) == words
+
+    async def test_s_single_card_midimap_restores_to_matching_ram(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        words = self._midimap_words("Card Map")
+        path = self._save_midimap_bundle(tmp_path, device, "M-CARD", 6, words)
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            reads_before = list(device.midimap_reads)
+            stores_before = list(device.midimap_stores)
+            prompt = await self._open_single_midimap_confirmation(
+                pilot, app, path
+            )
+            assert "Restore midimap M06" in prompt
+            assert "Card Map" in prompt
+            assert "erases" in prompt
+            assert device.midimap_reads == reads_before
+            assert device.midimap_stores == stores_before
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(400):
+                await pilot.pause()
+                if "restored M06" in str(status.render()):
+                    break
+            assert "restored M06" in str(status.render())
+            # M-CARD 6 lands in the matching M-RAM slot, and nowhere else.
+            assert device.midimap_stores == [*stores_before, (6, words)]
+            new_reads = device.midimap_reads[len(reads_before) :]
+            assert new_reads and set(new_reads) == {6}
+            assert device.read_midimap(6) == words
+
+    async def test_s_single_midimap_restore_cancel_sends_nothing(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        words = self._midimap_words("Kept Map")
+        path = self._save_midimap_bundle(tmp_path, device, "M-RAM", 2, words)
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            reads_before = list(device.midimap_reads)
+            stores_before = list(device.midimap_stores)
+            prompt = await self._open_single_midimap_confirmation(
+                pilot, app, path
+            )
+            assert "Restore midimap M02" in prompt
+            assert "Kept Map" in prompt
+            assert device.midimap_reads == reads_before
+            assert device.midimap_stores == stores_before
+            await pilot.press("n")
+            await pilot.pause()
+            assert not isinstance(app.screen, ConfirmScreen)
+            status = app.query_one("#status", Static)
+            assert "restore cancelled; nothing sent" in str(status.render())
+            assert device.midimap_reads == reads_before
+            assert device.midimap_stores == stores_before
+            assert list(tmp_path.glob("midimap_*.json")) == []
+            assert not any(isinstance(c, MidimapChange) for c in app._changes)
+
     async def test_a_card_midimap_backup_is_refused(
         self,
         app: EmorphedApp,
@@ -2829,3 +3101,895 @@ class TestRestoreFromBackup:
             assert not isinstance(app.screen, ConfirmScreen)
             status = app.query_one("#status", Static)
             assert "card midimaps are not writable" in str(status.render())
+
+
+class TestHyperpresetRestoreFromDeviceBundle:
+    """Hyperpreset restore from device backup bundles."""
+
+    async def test_s_restores_h_ram_hyperpreset_from_bundle(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(
+            banks.Kind.HYPERPRESET, "Bundled Hyperpreset", seed=42
+        )
+        path = tmp_path / "device-hyper.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "restored 1 H-RAM hyperpreset" in str(status.render()):
+                    break
+            assert "restored 1 H-RAM hyperpreset" in str(status.render())
+            assert device.read_hyperpreset(3) == messages.from_words(body)
+            assert any(isinstance(c, HyperpresetChange) for c in app._changes)
+
+    async def test_s_restores_h_card_hyperpreset_into_matching_h_ram(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyperpreset", seed=99)
+        path = tmp_path / "device-h-card.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-CARD", 5, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "restored 1 H-RAM hyperpreset" in str(status.render()):
+                    break
+            assert "restored 1 H-RAM hyperpreset" in str(status.render())
+            # H-CARD 5 maps to H-RAM 5
+            assert device.read_hyperpreset(5) == messages.from_words(body)
+
+    async def test_h_ram_and_h_card_conflict_is_refused(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        ram_body = fx.body_for(banks.Kind.HYPERPRESET, "RAM Hyper", seed=1)
+        card_body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=2)
+        path = tmp_path / "device-conflict.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    "H-RAM", 3, banks.Kind.HYPERPRESET, ram_body
+                ),
+                bk.DeviceBackupItem(
+                    "H-CARD", 3, banks.Kind.HYPERPRESET, card_body
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            # Select all regions (H-RAM and H-CARD) then confirm
+            await pilot.press("a")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            # Should be back at region selection screen with conflict message
+            assert isinstance(app.screen, MultiSelectScreen)
+            status = app.query_one("#status", Static)
+            for _ in range(20):
+                await pilot.pause()
+                if "H-RAM and H-CARD both target the same H-RAM slots" in str(
+                    status.render()
+                ):
+                    break
+            assert "choose either H-RAM or H-CARD for hyperpresets" in str(
+                status.render()
+            )
+
+    async def test_hyperpreset_restore_refused_when_gate_locked(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Locked Hyper", seed=7)
+        path = tmp_path / "device-locked.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 2, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        # Gate is locked (default) - do NOT toggle
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            # Should be refused at the gate check before any screen
+            status = app.query_one("#status", Static)
+            assert "write gate is locked" in str(status.render())
+
+    async def _restore_one(
+        self,
+        pilot: Pilot[None],
+        app: EmorphedApp,
+        path: str,
+    ) -> None:
+        """Walk a device bundle through to the restore confirmation."""
+        await pilot.pause()
+        assert isinstance(app.screen, MultiSelectScreen)
+        await pilot.press("i")
+        await pilot.pause()
+        assert isinstance(app.screen, MultiSelectScreen)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmScreen)
+        await pilot.press("y")
+
+    async def test_s_restores_the_same_target_twice_without_copy_collision(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Repeated restores to the same slot take fresh safety copies."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Repeat Hyper", seed=42)
+        path = tmp_path / "device-repeat.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            for _ in range(2):
+                said = _capture(app)
+                app._send_file_picked(str(path))
+                await self._restore_one(pilot, app, str(path))
+                for _ in range(800):
+                    await pilot.pause()
+                    if any(
+                        "restored 1 H-RAM hyperpreset" in m for m, _ in said
+                    ):
+                        break
+                assert any(
+                    "restored 1 H-RAM hyperpreset" in m for m, _ in said
+                ), said
+                assert device.read_hyperpreset(3) == list(
+                    messages.from_words(body)
+                )
+        copies = sorted(tmp_path.rglob("H-RAM-003*.json"))
+        assert len(copies) == 2, copies
+
+    async def test_hyperpreset_restore_shows_progress_screen(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """The restore shows the shared progress modal until it stops."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Progress Hyper", seed=6)
+        path = tmp_path / "device-progress.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            # Block the device read until the test releases it, so the
+            # progress modal is observed while the sweep is deterministically
+            # in flight rather than racing a short sleep against the worker.
+            release = threading.Event()
+            entered = threading.Event()
+            real_read = device.read_hyperpreset
+
+            def blocking(
+                slot: int, *, timeout: float | None = None
+            ) -> list[int]:
+                entered.set()
+                release.wait(timeout=10.0)
+                return real_read(slot, timeout=timeout)
+
+            device.read_hyperpreset = blocking  # type: ignore[assignment]
+            try:
+                await pilot.press("y")
+                # Bounded handshake: the modal is pushed before the worker
+                # starts, and the worker cannot pass its first read until
+                # the release below, so it is still mounted here.
+                entered_ok = await asyncio.to_thread(entered.wait, 10.0)
+                seen_progress = False
+                for _ in range(400):
+                    await pilot.pause()
+                    if isinstance(app.screen, HyperSendProgressScreen):
+                        seen_progress = True
+                        break
+                assert entered_ok, (
+                    "the restore worker never reached the device read"
+                )
+                assert seen_progress, "the progress modal never appeared"
+            finally:
+                release.set()
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "restored 1 H-RAM hyperpreset" in str(status.render()):
+                    break
+            assert "restored 1 H-RAM hyperpreset" in str(status.render())
+            assert not isinstance(app.screen, HyperSendProgressScreen)
+            assert device.read_hyperpreset(3) == list(
+                messages.from_words(body)
+            )
+
+    async def test_hyperpreset_restore_can_be_cancelled(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Cancelling the progress modal stops the sweep and sends nothing."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Cancellable", seed=6)
+        path = tmp_path / "device-cancel.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            # Block the device read so the restore worker cannot finish until
+            # the test releases it; this keeps the sweep in flight while the
+            # cancel is requested.
+            release = threading.Event()
+            real_read = device.read_hyperpreset
+
+            def blocking(
+                slot: int, *, timeout: float | None = None
+            ) -> list[int]:
+                release.wait()
+                return real_read(slot, timeout=timeout)
+
+            device.read_hyperpreset = blocking  # type: ignore[assignment]
+            await pilot.press("y")
+            await pilot.pause()
+            assert isinstance(app.screen, HyperSendProgressScreen)
+            # Request the cancel while the worker is blocked; the dialog
+            # stays mounted until the worker actually stops.
+            await pilot.press("escape")
+            assert isinstance(app.screen, HyperSendProgressScreen)
+            # Let the blocked read return so the sweep can stop.
+            release.set()
+            await pilot.pause()
+            for _ in range(800):
+                await pilot.pause()
+                if not isinstance(app.screen, HyperSendProgressScreen):
+                    break
+            assert not isinstance(app.screen, HyperSendProgressScreen)
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "cancelled" in str(status.render()):
+                    break
+            assert "cancelled" in str(status.render())
+            assert not any(
+                isinstance(c, HyperpresetChange) for c in app._changes
+            )
+            assert device.hyperpreset_writes == []
+
+    async def test_hyperpreset_restore_uncertain_is_not_sent(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """A read-back that does not agree is uncertain, never sent."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Uncertain Hyper", seed=5)
+        path = tmp_path / "device-uncertain.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            # Make only the post-write read-back disagree, like an unsure unit.
+            real_read = device.read_hyperpreset
+
+            def disagreeing(
+                slot: int, *, timeout: float | None = None
+            ) -> list[int]:
+                words = real_read(slot, timeout=timeout)
+                if slot == 3 and device.hyperpreset_writes:
+                    return [word ^ 1 for word in words]
+                return words
+
+            device.read_hyperpreset = disagreeing  # type: ignore[assignment]
+            await pilot.press("y")
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "uncertain" in str(status.render()):
+                    break
+            assert "uncertain" in str(status.render())
+            assert not any(
+                isinstance(c, HyperpresetChange) for c in app._changes
+            )
+            assert device.hyperpreset_writes  # the write was attempted
+
+    async def _drive_to_hyperpreset_confirm(
+        self, pilot: Pilot[None], app: EmorphedApp, path: str
+    ) -> None:
+        """Pick a device bundle and reach its restore confirmation."""
+        app._send_file_picked(path)
+        await pilot.pause()
+        assert isinstance(app.screen, MultiSelectScreen)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmScreen)
+
+    async def _wait_for_hyperpreset_report(
+        self, pilot: Pilot[None], app: EmorphedApp, status: Static
+    ) -> tuple[str, str]:
+        """Wait until the progress modal is gone and its report is up."""
+        status_text = ""
+        report_text = ""
+        for _ in range(800):
+            await pilot.pause()
+            status_text = str(status.render())
+            if isinstance(app.screen, ReportScreen):
+                report_text = str(
+                    app.screen.query_one(".body", Static).render()
+                )
+                break
+        return status_text, report_text
+
+    @staticmethod
+    def _hyperpreset_safety_dir(tmp_path: Path) -> str:
+        """The actual safety-copy directory a restore just created."""
+        dirs = sorted(
+            path
+            for path in tmp_path.rglob("pre-hyper-send-*")
+            if path.is_dir()
+        )
+        assert dirs, "no safety-copy directory was created"
+        return str(dirs[0])
+
+    @staticmethod
+    def _hyperpreset_bundle(
+        tmp_path: Path,
+        device: DemoDevice,
+        filename: str,
+        slots: tuple[tuple[int, str, int], ...],
+    ) -> Path:
+        """One invented H-RAM bundle with ``(number, name, seed)`` rows."""
+        path = tmp_path / filename
+        bk.save_device(
+            tuple(
+                bk.DeviceBackupItem(
+                    "H-RAM",
+                    number,
+                    banks.Kind.HYPERPRESET,
+                    fx.body_for(banks.Kind.HYPERPRESET, name, seed=seed),
+                )
+                for number, name, seed in slots
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        return path
+
+    async def test_hyper_restore_timeout_keeps_recovery_details(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """First-slot timeout: slot, reason, the rest and copies survive.
+
+        ``sent`` is empty, so no undo record exists to carry any of
+        this; the status line and the report that replaces the
+        progress modal are the only place it can live.
+        """
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        path = self._hyperpreset_bundle(
+            tmp_path,
+            device,
+            "device-timeout.json",
+            (
+                (3, "Timeout One", 31),
+                (4, "Timeout Two", 32),
+                (5, "Timeout Three", 33),
+            ),
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await self._drive_to_hyperpreset_confirm(pilot, app, str(path))
+            real_send = device.send_hyperpreset
+
+            def timing_out(
+                index: int, words: Any, *, timeout: float | None = None
+            ) -> None:
+                if index == 3:
+                    raise TimeoutError("write timed out [no reply]")
+                real_send(index, words, timeout=timeout)
+
+            device.send_hyperpreset = timing_out  # type: ignore[method-assign]
+            status = app.query_one("#status", Static)
+            await pilot.press("y")
+            status_text, report_text = await self._wait_for_hyperpreset_report(
+                pilot, app, status
+            )
+            assert not isinstance(app.screen, HyperSendProgressScreen)
+            assert isinstance(app.screen, ReportScreen)
+            backup_dir = self._hyperpreset_safety_dir(tmp_path)
+            for text in (status_text, report_text):
+                assert "restored 0 H-RAM hyperpreset(s)" in text
+                assert (
+                    "H-RAM 003 uncertain: write timed out [no reply]" in text
+                )
+                assert "H-RAM 004" in text
+                assert "H-RAM 005" in text
+                assert "unattempted" in text
+                assert backup_dir in text
+            assert status.has_class("refused")
+            assert not any(
+                isinstance(c, HyperpresetChange) for c in app._changes
+            )
+            assert app.catalog.live_name("H-RAM", 3) is None
+            assert app.catalog.live_name("H-RAM", 4) is None
+            assert app.catalog.live_name("H-RAM", 5) is None
+            assert device.hyperpreset_writes == []
+            assert (Path(backup_dir) / "H-RAM-003.json").exists()
+
+    async def test_hyper_restore_mismatch_keeps_recovery_details(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """First-slot mismatch: bounded status range, full report list."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        path = self._hyperpreset_bundle(
+            tmp_path,
+            device,
+            "device-mismatch.json",
+            tuple(
+                (number, f"Mismatch {number:03d}", 40 + number)
+                for number in range(3, 11)
+            ),
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await self._drive_to_hyperpreset_confirm(pilot, app, str(path))
+            real_read = device.read_hyperpreset
+
+            def disagreeing(
+                slot: int, *, timeout: float | None = None
+            ) -> list[int]:
+                words = real_read(slot, timeout=timeout)
+                if slot == 3 and device.hyperpreset_writes:
+                    return [word ^ 1 for word in words]
+                return words
+
+            device.read_hyperpreset = disagreeing  # type: ignore[assignment]
+            status = app.query_one("#status", Static)
+            await pilot.press("y")
+            status_text, report_text = await self._wait_for_hyperpreset_report(
+                pilot, app, status
+            )
+            assert not isinstance(app.screen, HyperSendProgressScreen)
+            assert isinstance(app.screen, ReportScreen)
+            backup_dir = self._hyperpreset_safety_dir(tmp_path)
+            reason = "read-back disagreed (0/237 words agree)"
+            for text in (status_text, report_text):
+                assert f"H-RAM 003 uncertain: {reason}" in text
+                assert "unattempted" in text
+                assert backup_dir in text
+            # The one-line status bounds the seven unattempted slots
+            # as a range; the report names every one of them.
+            assert "unattempted H-RAM 004-H-RAM 010 (7 slots)" in status_text
+            for number in range(4, 11):
+                assert f"H-RAM {number:03d}" in report_text
+            assert status.has_class("refused")
+            assert not any(
+                isinstance(c, HyperpresetChange) for c in app._changes
+            )
+            assert app.catalog.live_name("H-RAM", 3) is None
+            assert [index for index, _ in device.hyperpreset_writes] == [3]
+            assert (Path(backup_dir) / "H-RAM-003.json").exists()
+
+    async def test_hyper_restore_partial_reports_only_agreed_undo(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Partial success: undo/name only for the slot that agreed."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        path = self._hyperpreset_bundle(
+            tmp_path,
+            device,
+            "device-partial.json",
+            (
+                (3, "Partial One", 51),
+                (4, "Partial Two", 52),
+                (5, "Partial Three", 53),
+            ),
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await self._drive_to_hyperpreset_confirm(pilot, app, str(path))
+            real_read = device.read_hyperpreset
+
+            def disagreeing(
+                slot: int, *, timeout: float | None = None
+            ) -> list[int]:
+                words = real_read(slot, timeout=timeout)
+                if slot == 4 and device.hyperpreset_writes:
+                    return [word ^ 1 for word in words]
+                return words
+
+            device.read_hyperpreset = disagreeing  # type: ignore[assignment]
+            status = app.query_one("#status", Static)
+            await pilot.press("y")
+            status_text, report_text = await self._wait_for_hyperpreset_report(
+                pilot, app, status
+            )
+            assert not isinstance(app.screen, HyperSendProgressScreen)
+            assert isinstance(app.screen, ReportScreen)
+            backup_dir = self._hyperpreset_safety_dir(tmp_path)
+            for text in (status_text, report_text):
+                assert (
+                    "restored 1 H-RAM hyperpreset(s), 1 uncertain, "
+                    "1 unattempted" in text
+                )
+                assert "H-RAM 004 uncertain: read-back disagreed" in text
+                assert "H-RAM 005" in text
+                assert backup_dir in text
+            assert "sent: H-RAM 003" in report_text
+            assert status.has_class("refused")
+            changes = [
+                change
+                for change in app._changes
+                if isinstance(change, HyperpresetChange)
+            ]
+            assert [change.index for change in changes] == [3]
+            assert app.catalog.live_name("H-RAM", 3) == "Partial One"
+            assert app.catalog.live_name("H-RAM", 4) is None
+            assert app.catalog.live_name("H-RAM", 5) is None
+            assert [index for index, _ in device.hyperpreset_writes] == [
+                3,
+                4,
+            ]
+            for number in (3, 4, 5):
+                name = f"H-RAM-{number:03d}.json"
+                assert (Path(backup_dir) / name).exists()
+
+    async def test_hyper_restore_cancelled_keeps_backup_not_uncertain(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Cancel after the copies: their location stays, unattempted
+        slots are never called uncertain, and only the agreed first
+        write gains an undo record and a live name."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        path = self._hyperpreset_bundle(
+            tmp_path,
+            device,
+            "device-cancel-copies.json",
+            (
+                (3, "Cancel One", 61),
+                (4, "Cancel Two", 62),
+                (5, "Cancel Three", 63),
+            ),
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await self._drive_to_hyperpreset_confirm(pilot, app, str(path))
+            release = threading.Event()
+            entered = threading.Event()
+            real_send = device.send_hyperpreset
+
+            def blocking(
+                index: int, words: Any, *, timeout: float | None = None
+            ) -> None:
+                entered.set()
+                release.wait(timeout=10.0)
+                real_send(index, words, timeout=timeout)
+
+            device.send_hyperpreset = blocking  # type: ignore[method-assign]
+            status = app.query_one("#status", Static)
+            await pilot.press("y")
+            entered_ok = await asyncio.to_thread(entered.wait, 10.0)
+            try:
+                seen_progress = False
+                for _ in range(400):
+                    await pilot.pause()
+                    if isinstance(app.screen, HyperSendProgressScreen):
+                        seen_progress = True
+                        break
+                assert entered_ok, "the worker never reached the write"
+                assert seen_progress, "the progress modal never appeared"
+                await pilot.press("escape")
+                assert isinstance(app.screen, HyperSendProgressScreen)
+            finally:
+                release.set()
+            status_text, report_text = await self._wait_for_hyperpreset_report(
+                pilot, app, status
+            )
+            assert not isinstance(app.screen, HyperSendProgressScreen)
+            assert isinstance(app.screen, ReportScreen)
+            backup_dir = self._hyperpreset_safety_dir(tmp_path)
+            for text in (status_text, report_text):
+                assert "cancelled" in text
+                assert "unattempted" in text
+                assert "H-RAM 004" in text
+                assert "H-RAM 005" in text
+                assert backup_dir in text
+                assert "uncertain" not in text
+            assert "sent: H-RAM 003" in report_text
+            assert status.has_class("refused")
+            changes = [
+                change
+                for change in app._changes
+                if isinstance(change, HyperpresetChange)
+            ]
+            assert [change.index for change in changes] == [3]
+            assert app.catalog.live_name("H-RAM", 3) == "Cancel One"
+            assert app.catalog.live_name("H-RAM", 4) is None
+            assert app.catalog.live_name("H-RAM", 5) is None
+            assert [index for index, _ in device.hyperpreset_writes] == [3]
+            assert (Path(backup_dir) / "H-RAM-003.json").exists()
+
+    async def test_hyperpreset_restore_records_agreed_name_as_live(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Only an agreed write refreshes the live H-RAM name."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Agreed Name", seed=8)
+        path = tmp_path / "device-name.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        assert app.catalog.live_name("H-RAM", 3) is None
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await self._restore_one(pilot, app, str(path))
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "restored 1 H-RAM hyperpreset" in str(status.render()):
+                    break
+            assert "restored 1 H-RAM hyperpreset" in str(status.render())
+        assert app.catalog.live_name("H-RAM", 3) == "Agreed Name"
+        assert app.catalog.is_live("H-RAM", 3)
+
+    async def test_h_ram_rows_are_not_read_only_in_the_chooser(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """H-RAM is a writable restore target, never read-only."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        ram_body = fx.body_for(banks.Kind.HYPERPRESET, "RAM Hyper", seed=1)
+        card_body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=2)
+        path = tmp_path / "device-labels.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    "H-RAM", 3, banks.Kind.HYPERPRESET, ram_body
+                ),
+                bk.DeviceBackupItem(
+                    "H-CARD", 5, banks.Kind.HYPERPRESET, card_body
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            region_labels = [label for _key, label in app.screen._choices]
+            # H-CARD is source-only, mapping into matching H-RAM slots.
+            assert any(
+                "→ matching H-RAM slots" in label for label in region_labels
+            )
+            # H-RAM is writable, never read-only, at region level.
+            assert any("(writable)" in label for label in region_labels)
+            assert not any("read-only" in label for label in region_labels)
+            # Individual chooser: H-RAM row has no read-only tag.
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            row_labels = [label for _key, label in app.screen._choices]
+            assert "H-RAM 003 · RAM Hyper" in row_labels
+            assert not any("read-only" in label for label in row_labels)
+            await pilot.press("escape")
+            await pilot.pause()
+
+    async def test_h_card_row_is_read_only_in_the_chooser(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """A card-only bundle keeps its H-CARD row read-only in the chooser."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        card_body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=2)
+        path = tmp_path / "device-card-only.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    "H-CARD", 5, banks.Kind.HYPERPRESET, card_body
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            row_labels = [label for _key, label in app.screen._choices]
+            assert "H-CARD 005 · Card Hyper · read-only" in row_labels
+            await pilot.press("escape")
+            await pilot.pause()
+
+    async def test_hyperpreset_restore_writes_h_ram_never_h_card(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """An H-CARD source restores into its matching H-RAM slot only."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=99)
+        path = tmp_path / "device-h-card.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-CARD", 5, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await self._restore_one(pilot, app, str(path))
+            status = app.query_one("#status", Static)
+            for _ in range(800):
+                await pilot.pause()
+                if "restored 1 H-RAM hyperpreset" in str(status.render()):
+                    break
+            assert "restored 1 H-RAM hyperpreset" in str(status.render())
+        # H-CARD 5 maps to H-RAM 5; no card index was ever written.
+        assert device.hyperpreset_writes == [
+            (5, list(messages.from_words(body)))
+        ]
+        assert all(index < 128 for index, _ in device.hyperpreset_writes)
+        assert device.read_hyperpreset(5) == list(messages.from_words(body))

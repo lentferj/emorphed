@@ -78,6 +78,7 @@ from emorphed.screens import (
     KEY_HINTS,
     DeviceBackupRequest,
     DeviceBackupScreen,
+    HyperSendProgressScreen,
     KeyHints,
     MidimapPickerScreen,
     MultiSelectResult,
@@ -96,7 +97,15 @@ from emorphed.syxdblib import (
 from emorphed.syxdbui import EmuLibraryScreen
 from emorphed.text import literal
 from emu import backup as bkmod
-from emu import banks, fileload, importer, loadplan, presetsend, records
+from emu import (
+    banks,
+    fileload,
+    hypersend,
+    importer,
+    loadplan,
+    presetsend,
+    records,
+)
 from emu import capture as capmod
 from emu import catalog as cat
 from emu import config as cfgmod
@@ -259,6 +268,21 @@ class PresetChange:
     words: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class HyperpresetChange:
+    """One hyperpreset write: the H-RAM slot and the words it held before.
+
+    The same shape as :class:`PresetChange`, for the other region that has a
+    stored-data write message. A hyperpreset send pushes one of these per
+    agreed write; ``z`` puts the 237 words back through the same safety-copy
+    and read-back fence the send used. No hardware claim is made here: the
+    frame is transcribed and the fence is synthetic.
+    """
+
+    index: int
+    words: tuple[int, ...]
+
+
 class _ChangesView(list[Any]):
     def __init__(self, log: UndoLog, changes: list[Any]) -> None:
         super().__init__(changes)
@@ -288,7 +312,162 @@ def _change_label(change: object) -> str:  # noqa: PLR0911
         return "midimap"
     if isinstance(change, PresetChange):
         return "preset"
+    if isinstance(change, HyperpresetChange):
+        return "hyperpreset"
     return "change"
+
+
+def _hyper_ram_label(index: int) -> str:
+    """One H-RAM index as the interface names it: ``H-RAM 003``."""
+    number = index - banks.region("H-RAM").first
+    return f"H-RAM {number:03d}"
+
+
+def _hyper_labels(indexes: Sequence[int]) -> str:
+    """Every index named once, in the order given."""
+    unique = dict.fromkeys(indexes)
+    return ", ".join(_hyper_ram_label(index) for index in unique)
+
+
+def _hyper_labels_bounded(indexes: Sequence[int]) -> str:
+    """Indexes named compactly but without hiding any slot.
+
+    Short consecutive runs are listed in full; a run of four or more
+    is one unambiguous range with its count, ``H-RAM 004-H-RAM 010
+    (7 slots)``, never a bare count.
+    """
+    ordered = sorted(dict.fromkeys(indexes))
+    if not ordered:
+        return ""
+    runs: list[tuple[int, int]] = []
+    first = previous = ordered[0]
+    for index in ordered[1:]:
+        if index == previous + 1:
+            previous = index
+            continue
+        runs.append((first, previous))
+        first = previous = index
+    runs.append((first, previous))
+    parts: list[str] = []
+    for first, last in runs:
+        if last - first < 3:
+            parts.append(
+                ", ".join(
+                    _hyper_ram_label(index) for index in range(first, last + 1)
+                )
+            )
+        else:
+            parts.append(
+                f"{_hyper_ram_label(first)}-{_hyper_ram_label(last)} "
+                f"({last - first + 1} slots)"
+            )
+    return ", ".join(parts)
+
+
+def _uncertain_without_failure(
+    outcome: hypersend.SendOutcome,
+) -> tuple[int, ...]:
+    """Uncertain indexes the failures do not already name."""
+    failed = {failure.index for failure in outcome.failures}
+    return tuple(
+        index
+        for index in dict.fromkeys(outcome.uncertain)
+        if index not in failed
+    )
+
+
+def _hyperpreset_failure_lines(
+    outcome: hypersend.SendOutcome, *, bounded: bool
+) -> list[str]:
+    """One line per failed slot, its reason rendered literally."""
+    lines: list[str] = []
+    for failure in outcome.failures:
+        kind = "uncertain" if failure.uncertain else "failed"
+        lines.append(
+            f"{_hyper_ram_label(failure.index)} {kind}: "
+            f"{literal(failure.reason or kind)}"
+        )
+    extra = _uncertain_without_failure(outcome)
+    if extra:
+        named = (
+            _hyper_labels_bounded(extra) if bounded else _hyper_labels(extra)
+        )
+        lines.append(f"uncertain: {named}")
+    return lines
+
+
+def _hyperpreset_headline_parts(
+    outcome: hypersend.SendOutcome,
+) -> list[str]:
+    """The counts that open both the status line and the report."""
+    parts = [f"restored {len(outcome.sent)} H-RAM hyperpreset(s)"]
+    if outcome.failures:
+        word = (
+            "uncertain"
+            if any(failure.uncertain for failure in outcome.failures)
+            else "failed"
+        )
+        parts.append(f"{len(outcome.failures)} {word}")
+    elif outcome.uncertain:
+        parts.append(f"{len(outcome.uncertain)} uncertain")
+    unattempted = len(dict.fromkeys(outcome.unattempted))
+    if unattempted:
+        parts.append(f"{unattempted} unattempted")
+    if outcome.cancelled:
+        parts.append("cancelled")
+    return parts
+
+
+def _hyperpreset_restore_sentence(
+    outcome: hypersend.SendOutcome,
+) -> str:
+    """The persistent status line for one hyperpreset restore.
+
+    Counts alone are not a recovery path: the line also names each
+    failed slot and its reason, the unattempted slots, and where the
+    safety copies are -- even when nothing was sent, so no undo entry
+    carries that information instead.
+    """
+    unattempted = tuple(dict.fromkeys(outcome.unattempted))
+    sentence = ", ".join(_hyperpreset_headline_parts(outcome))
+    details = _hyperpreset_failure_lines(outcome, bounded=True)
+    if unattempted:
+        details.append(f"unattempted {_hyper_labels_bounded(unattempted)}")
+    if outcome.backup_dir:
+        details.append(f"safety copies in {literal(outcome.backup_dir)}")
+    if outcome.sent:
+        details.append("z undoes")
+    if details:
+        sentence += "; " + "; ".join(details)
+    return sentence
+
+
+def _hyperpreset_restore_report(
+    outcome: hypersend.SendOutcome,
+) -> str:
+    """The full account behind the status line, for a ReportScreen.
+
+    Unlike the one-line status, this names every unattempted slot in
+    full, so a long bounded range there stays recoverable slot by
+    slot. Unattempted slots are never called uncertain: only a slot a
+    write was attempted on and not read back agreeing earns that word.
+    """
+    lines = [", ".join(_hyperpreset_headline_parts(outcome))]
+    if outcome.sent:
+        lines.append(f"sent: {_hyper_labels(outcome.sent)}")
+    lines.extend(_hyperpreset_failure_lines(outcome, bounded=False))
+    unattempted = tuple(dict.fromkeys(outcome.unattempted))
+    if unattempted:
+        lines.append(f"unattempted: {_hyper_labels(unattempted)}")
+    if outcome.cancelled:
+        lines.append("cancelled: the sweep stopped where it was")
+    if outcome.backup_dir:
+        lines.append(f"safety copies in {literal(outcome.backup_dir)}")
+    else:
+        lines.append("safety copies: none were written")
+    if outcome.sent:
+        lines.append("agreed writes can be undone with z")
+    return "\n".join(lines)
 
 
 Change = FavouriteChange | RatingChange | TagNoteChange
@@ -2088,9 +2267,7 @@ class EmorphedApp(App[None]):
                 targets,
             )
 
-    def _retire_send(
-        self, progress: SendProgressScreen, token: object
-    ) -> bool:
+    def _retire_send(self, progress: Any, token: object) -> bool:
         """Whether this completion still owns the run; release it if so."""
         if token is not self._send_token:
             return False
@@ -2112,14 +2289,17 @@ class EmorphedApp(App[None]):
             return
         self._say_on(status_screen, f"send failed: {message}", refused=True)
 
-    def _note_live_preset_name(self, index: int, name: str) -> None:
+    def _note_live_preset_name(
+        self, index: int, name: str, *, region_id: str = "P-RAM"
+    ) -> None:
         """Record a slot's written or restored name as the live one.
 
         The write has already been read back, so the name it agreed on is
         the unit's name for that slot; the browser should show it without
-        waiting for ``r``. Only P-RAM is a send target.
+        waiting for ``r``. The default region is P-RAM, the only preset
+        send target; a hyperpreset restore passes ``H-RAM`` instead.
         """
-        region = banks.region("P-RAM")
+        region = banks.region(region_id)
         number = index - region.first
         if not 0 <= number < region.count:
             return
@@ -2523,7 +2703,11 @@ class EmorphedApp(App[None]):
     def _default_restore_regions(present: set[str]) -> tuple[str, ...]:
         """Prefer RAM sources; card data is a fallback, not an extra source."""
         selected: list[str] = []
-        for ram, card in (("P-RAM", "P-CARD"), ("M-RAM", "M-CARD")):
+        for ram, card in (
+            ("P-RAM", "P-CARD"),
+            ("H-RAM", "H-CARD"),
+            ("M-RAM", "M-CARD"),
+        ):
             if ram in present:
                 selected.append(ram)
             elif card in present:
@@ -2534,8 +2718,10 @@ class EmorphedApp(App[None]):
     def _restore_region_label(region: str, label: str) -> str:
         if region in {"P-CARD", "M-CARD"}:
             return f"{label} → matching RAM slots"
-        if region in {"H-RAM", "H-CARD"}:
-            return f"{label} · no restore path"
+        if region == "H-CARD":
+            return f"{label} → matching H-RAM slots"
+        if region == "H-RAM":
+            return f"{label} (writable)"
         return label
 
     def _device_restore_types_chosen(
@@ -2553,11 +2739,14 @@ class EmorphedApp(App[None]):
         selected_regions = {str(region) for region in result.selected}
         conflict = self._restore_source_conflict(selected_regions)
         if conflict is not None:
+            # Show the conflict message immediately, then re-offer the
+            # region selection.
+            self.notify_status(conflict, refused=True)
             self._offer_device_backup_record(
                 path,
                 records_in_file,
                 selected=tuple(sorted(selected_regions)),
-                message=conflict,
+                message="",
             )
             return
         records = tuple(
@@ -2577,7 +2766,7 @@ class EmorphedApp(App[None]):
                 f"{item.name or '(unnamed)'}"
                 + (
                     " · read-only"
-                    if item.region not in {"P-RAM", "M-RAM"}
+                    if item.region in {"P-CARD", "M-CARD", "H-CARD"}
                     else ""
                 ),
             )
@@ -2599,7 +2788,7 @@ class EmorphedApp(App[None]):
             ),
         )
 
-    def _restore_device_records_chosen(  # noqa: PLR0911
+    def _restore_device_records_chosen(
         self,
         path: str,
         records_in_file: Sequence[bkmod.DeviceRestoreRecord],
@@ -2609,100 +2798,258 @@ class EmorphedApp(App[None]):
             self.notify_status("restore cancelled; nothing sent")
             return
         chosen = tuple(records_in_file[int(index)] for index in selected)
-        if any(item.region in {"H-RAM", "H-CARD"} for item in chosen):
-            self.notify_status(
-                "restore refused: hyperpreset records have no restore path "
-                "in this build; unmark them and try again",
-                refused=True,
-            )
-            return
         preset_sources = {
             item.region for item in chosen if item.kind == banks.Kind.PRESET
+        }
+        hyperpreset_sources = {
+            item.region
+            for item in chosen
+            if item.kind == banks.Kind.HYPERPRESET
         }
         midimap_sources = {
             item.region for item in chosen if item.kind == banks.Kind.MIDIMAP
         }
-        if {"P-RAM", "P-CARD"} <= preset_sources:
-            self.notify_status(
-                "restore refused: P-RAM and P-CARD both target the same "
-                "P-RAM slots; choose one preset source",
-                refused=True,
-            )
-            return
-        if {"M-RAM", "M-CARD"} <= midimap_sources:
-            self.notify_status(
-                "restore refused: M-RAM and M-CARD both target the same "
-                "M-RAM slots; choose one midimap source",
-                refused=True,
-            )
-            return
-        if preset_sources and midimap_sources:
+        # One kind at a time.
+        kinds_chosen = sum(
+            1
+            for s in (preset_sources, hyperpreset_sources, midimap_sources)
+            if s
+        )
+        if kinds_chosen > 1:
             self.notify_status(
                 "restore refused: choose one stored type at a time",
                 refused=True,
             )
             return
         if preset_sources:
-            if not preset_sources <= {"P-RAM", "P-CARD"}:
+            self._restore_preset_records(path, chosen, preset_sources)
+            return
+        if hyperpreset_sources:
+            self._restore_hyperpreset_records(
+                path, chosen, hyperpreset_sources
+            )
+            return
+        if midimap_sources:
+            self._restore_midimap_records(path, chosen, midimap_sources)
+            return
+        self.notify_status(
+            "restore refused: no recognised records selected", refused=True
+        )
+
+    def _restore_preset_records(
+        self,
+        path: str,
+        chosen: Sequence[bkmod.DeviceRestoreRecord],
+        sources: set[str],
+    ) -> None:
+        if not sources <= {"P-RAM", "P-CARD"}:
+            self.notify_status(
+                "restore refused: unsupported preset source", refused=True
+            )
+            return
+        if {"P-RAM", "P-CARD"} <= sources:
+            self.notify_status(
+                "restore refused: P-RAM and P-CARD both target the same "
+                "P-RAM slots; choose one preset source",
+                refused=True,
+            )
+            return
+        targets = tuple(
+            presetsend.SendTarget(
+                index=banks.region("P-RAM").first + item.number,
+                body=msg.to_words(item.words),
+                name=item.name,
+                source_label=f"backup {os.path.basename(path)}",
+            )
+            for item in chosen
+            if item.kind == banks.Kind.PRESET
+        )
+        card_note = (
+            "Card presets will be restored into matching P-RAM slots.\n"
+            if "P-CARD" in sources
+            else ""
+        )
+        text = (
+            f"Restore {len(targets)} P-RAM preset(s) from "
+            f"{literal(os.path.basename(path))}?\n"
+            f"{card_note}"
+            "Every target is read and safety-copied first; each write is "
+            "read back, and an agreed one can be undone with z."
+        )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Restore", danger=True),
+            lambda yes: self._send_confirmed(targets, yes, None),
+        )
+
+    def _restore_hyperpreset_records(
+        self,
+        path: str,
+        chosen: Sequence[bkmod.DeviceRestoreRecord],
+        sources: set[str],
+    ) -> None:
+        if not sources <= {"H-RAM", "H-CARD"}:
+            self.notify_status(
+                "restore refused: unsupported hyperpreset source", refused=True
+            )
+            return
+        if {"H-RAM", "H-CARD"} <= sources:
+            self.notify_status(
+                "restore refused: H-RAM and H-CARD both target the same "
+                "H-RAM slots; choose one hyperpreset source",
+                refused=True,
+            )
+            return
+        # Filter to hyperpreset items only
+        hyper_items = tuple(
+            item for item in chosen if item.kind == banks.Kind.HYPERPRESET
+        )
+        if not hyper_items:
+            self.notify_status(
+                "restore refused: no hyperpreset records selected",
+                refused=True,
+            )
+            return
+        # H-CARD sources restore into their matching H-RAM slot; H-RAM
+        # stays where it is. Plan every target before the confirmation:
+        # H-RAM only, no duplicates, whole 237-word bodies.
+        ram_region = banks.region("H-RAM")
+        planned: list[hypersend.SendTarget] = []
+        for item in hyper_items:
+            target_index = ram_region.first + item.number
+            if not ram_region.first <= target_index <= ram_region.last:
                 self.notify_status(
-                    "restore refused: unsupported preset source",
+                    "restore refused: hyperpreset "
+                    f"{item.number:03d} is outside writable "
+                    f"H-RAM {ram_region.first:03d}-{ram_region.last:03d}",
                     refused=True,
                 )
                 return
-            targets = tuple(
-                presetsend.SendTarget(
-                    index=banks.region("P-RAM").first + item.number,
+            planned.append(
+                hypersend.SendTarget(
+                    index=target_index,
                     body=msg.to_words(item.words),
                     name=item.name,
                     source_label=f"backup {os.path.basename(path)}",
                 )
-                for item in chosen
-                if item.kind == banks.Kind.PRESET
             )
-            card_note = (
-                "Card presets will be restored into matching P-RAM slots.\n"
-                if "P-CARD" in preset_sources
-                else ""
+        # `plan` refuses a row whose source label names an unknown region,
+        # so the planning rows carry an empty label: their indexes already
+        # name the H-RAM targets, and execute re-validates them for real.
+        try:
+            targets = hypersend.plan(
+                tuple(
+                    hypersend.SendTarget(
+                        index=target.index,
+                        body=target.body,
+                        name=target.name,
+                        source_label="",
+                    )
+                    for target in planned
+                )
             )
-            text = (
-                f"Restore {len(targets)} P-RAM preset(s) from "
-                f"{literal(os.path.basename(path))}?\n"
-                f"{card_note}"
-                "Every target is read and safety-copied first; each write is "
-                "read back, and an agreed one can be undone with z."
-            )
-            self.push_screen(
-                ConfirmScreen(text, confirm="Restore", danger=True),
-                lambda yes: self._send_confirmed(targets, yes, None),
+        except hypersend.HyperSendError as exc:
+            self.notify_status(
+                f"restore refused: {exc}; nothing sent", refused=True
             )
             return
-        if len(chosen) > 1:
-            self._restore_midimap_records(path, chosen)
-            return
-        item = chosen[0]
-        plan = bkmod.RestorePlan(
-            path=path,
-            kind=bkmod.KIND_MIDIMAP,
-            slot=str(banks.region("M-RAM").first + item.number),
-            name=item.name,
-            words=item.words,
+        card_note = (
+            "Card hyperpresets will be restored into matching H-RAM slots.\n"
+            if "H-CARD" in sources
+            else ""
         )
-        self._restore_midimap_backup(plan)
+        text = (
+            f"Restore {len(targets)} H-RAM hyperpreset(s) from "
+            f"{literal(os.path.basename(path))}?\n"
+            f"{card_note}"
+            "Every target is read and safety-copied first; each write is "
+            "read back, and an agreed one can be undone with z."
+        )
+        self.push_screen(
+            ConfirmScreen(text, confirm="Restore", danger=True),
+            lambda yes: self._restore_hyperpreset_confirmed(targets, yes),
+        )
+
+    def _restore_hyperpreset_confirmed(
+        self,
+        targets: tuple[hypersend.SendTarget, ...],
+        confirmed: bool | None,
+    ) -> None:
+        if not confirmed:
+            self.notify_status("restore cancelled; nothing sent")
+            return
+        # The gate can be locked again between the prompt and the answer.
+        refusal = self._gate.refuse()
+        if refusal is not None:
+            self.notify_status(f"restore refused: {refusal}", refused=True)
+            return
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self.notify_status("restore refused: busy", refused=True)
+            return
+        progress = HyperSendProgressScreen(len(targets))
+        token = object()
+        self._send_token = token
+        self._send_cancels.add(progress.cancel)
+        try:
+            self.push_screen(progress)
+        except Exception:
+            self._send_cancels.discard(progress.cancel)
+            self._send_token = None
+            self._exchange.release()
+            raise
+        self.call_after_refresh(
+            self._start_restore_hyperpresets, targets, progress, token
+        )
+
+    def _restore_midimap_records(
+        self,
+        path: str,
+        chosen: Sequence[bkmod.DeviceRestoreRecord],
+        sources: set[str],
+    ) -> None:
+        if not sources <= {"M-RAM", "M-CARD"}:
+            self.notify_status(
+                "restore refused: unsupported midimap source", refused=True
+            )
+            return
+        if {"M-RAM", "M-CARD"} <= sources:
+            self.notify_status(
+                "restore refused: M-RAM and M-CARD both target the same "
+                "M-RAM slots; choose one midimap source",
+                refused=True,
+            )
+            return
+        midimap_items = tuple(
+            item for item in chosen if item.kind == banks.Kind.MIDIMAP
+        )
+        if len(midimap_items) == 1:
+            item = midimap_items[0]
+            plan = bkmod.RestorePlan(
+                path=path,
+                kind=bkmod.KIND_MIDIMAP,
+                slot=str(banks.region("M-RAM").first + item.number),
+                name=item.name,
+                words=item.words,
+            )
+            self._restore_midimap_backup(plan)
+            return
+        self._restore_midimap_records_worker_entry(path, chosen)
 
     @staticmethod
     def _restore_source_conflict(regions: set[str]) -> str | None:
         for ram, card, label in (
             ("P-RAM", "P-CARD", "preset"),
+            ("H-RAM", "H-CARD", "hyperpreset"),
             ("M-RAM", "M-CARD", "midimap"),
         ):
             if ram in regions and card in regions:
                 return (
-                    f"restore refused: choose either {ram} or {card} "
-                    f"for {label}s; card data maps to the matching RAM slots"
+                    "restore refused: choose either "
+                    f"{ram} or {card} for {label}s; "
+                    "card data maps to the matching RAM slots"
                 )
         return None
 
-    def _restore_midimap_records(
+    def _restore_midimap_records_worker_entry(
         self,
         path: str,
         items: Sequence[bkmod.DeviceRestoreRecord],
@@ -2805,6 +3152,132 @@ class EmorphedApp(App[None]):
             f"{len(previous) - len(agreed)} not restored",
             refused=True,
         )
+
+    def _start_restore_hyperpresets(
+        self,
+        targets: tuple[hypersend.SendTarget, ...],
+        progress: HyperSendProgressScreen,
+        token: object,
+    ) -> None:
+        if token is not self._send_token:
+            return
+        worker = self._restore_hyperpresets_worker(targets, progress, token)
+        self._active_workers.add(id(worker))
+        if worker.is_finished:
+            self._active_workers.discard(id(worker))
+
+    @work(thread=True)
+    def _restore_hyperpresets_worker(
+        self,
+        targets: tuple[hypersend.SendTarget, ...],
+        progress: HyperSendProgressScreen,
+        token: object,
+    ) -> None:
+        """**MIDI only** -- one fenced ``hypersend.execute`` sweep.
+
+        Reads and safety-copies every H-RAM target, writes and reads each
+        back, and stops at the first uncertain write. The safety copies go
+        into a fresh directory via :func:`emu.hypersend.new_safety_dir`, so
+        repeated restores never collide on a fixed path.
+        """
+        outcome: hypersend.SendOutcome | None = None
+        failure: BaseException | None = None
+        try:
+            with self._busy_gate:
+                outcome = hypersend.execute(
+                    self.device,
+                    targets,
+                    cancel=progress.cancel,
+                    progress=lambda index, done, total, **counts: (
+                        self.call_from_thread(
+                            progress.update_progress,
+                            index,
+                            done,
+                            total,
+                            **counts,
+                        )
+                    ),
+                )
+        except _BRIDGE_ERRORS as exc:
+            failure = exc
+        finally:
+            self._exchange.release()
+            with contextlib.suppress(Exception):
+                self._active_workers.discard(id(get_current_worker()))
+        self.call_from_thread(
+            self._finish_restore_hyperpresets,
+            progress,
+            token,
+            outcome,
+            failure,
+            targets,
+        )
+
+    def _finish_restore_hyperpresets(
+        self,
+        progress: HyperSendProgressScreen,
+        token: object,
+        outcome: hypersend.SendOutcome | None,
+        failure: BaseException | None,
+        targets: tuple[hypersend.SendTarget, ...],
+    ) -> None:
+        if not self._retire_send(progress, token):
+            return
+        if failure is not None:
+            self.notify_status(
+                f"restore hyperpresets failed: {literal(str(failure))}",
+                refused=True,
+            )
+            return
+        if outcome is None:
+            self.notify_status(
+                "restore hyperpresets failed: no outcome; nothing sent",
+                refused=True,
+            )
+            return
+        by_index = {
+            target.index: msg.decode_name(
+                msg.from_words(target.body)[: msg.NAME_CHARS]
+            ).rstrip()
+            for target in targets
+        }
+        previous = dict(outcome.previous)
+        # Only agreed writes are undone and reflected as live names: an
+        # uncertain slot's state is unknown, and an unattempted slot was
+        # never touched, so neither gets an undo record or a name refresh.
+        for index in outcome.sent:
+            self._push_change(HyperpresetChange(index, previous[index]))
+            self._note_live_preset_name(
+                index, by_index[index], region_id="H-RAM"
+            )
+        if outcome.sent:
+            self._refill_keeping_place()
+        # The progress modal is already retired above, so its outcome
+        # text would be lost with it. The recovery details therefore go
+        # on the persistent status line -- failed slots and reasons,
+        # unattempted slots, and the safety-copy directory even when
+        # ``sent`` is empty -- and, when the restore is incomplete, into
+        # a report screen that stays until the user closes it.
+        sentence = _hyperpreset_restore_sentence(outcome)
+        refused = bool(
+            outcome.failures
+            or outcome.unattempted
+            or outcome.cancelled
+            or not outcome.sent
+        )
+        self.notify_status(sentence, refused=refused)
+        if refused and (
+            outcome.failures
+            or outcome.uncertain
+            or outcome.unattempted
+            or outcome.cancelled
+        ):
+            self.push_screen(
+                ReportScreen(
+                    "Restore hyperpresets",
+                    _hyperpreset_restore_report(outcome),
+                )
+            )
 
     def _restore_preset_backup(self, plan: Any) -> None:
         try:
@@ -4089,12 +4562,13 @@ class EmorphedApp(App[None]):
     def _schedule_undo(self, count: int | None) -> None:
         """Start the undo as a task and return at once.
 
-        ``_undo_master_edits`` awaits a preset-restore worker; awaiting it
-        inside a key handler would stop the App processing messages until
-        the restore finished, so it is scheduled instead. Not exclusive: a
-        second press must not cancel the first task mid-restore, because
-        the records it consumed from the log would be lost. The busy guard
-        is what keeps a second press from racing the first.
+        ``_undo_master_edits`` awaits a preset- or hyperpreset-restore
+        worker; awaiting it inside a key handler would stop the App
+        processing messages until the restore finished, so it is scheduled
+        instead. Not exclusive: a second press must not cancel the first
+        task mid-restore, because the records it consumed from the log
+        would be lost. The busy guard is what keeps a second press from
+        racing the first.
         """
         if self._busy:
             self.notify_status("busy", refused=True)
@@ -4196,6 +4670,79 @@ class EmorphedApp(App[None]):
             except Exception:  # noqa: S110
                 pass
         return ok, sentence
+
+    async def _restore_hyperpreset(
+        self, index: int, words: tuple[int, ...]
+    ) -> tuple[bool, str]:
+        """Put one stored hyperpreset back (one H-RAM write), with a read-back.
+
+        This is the same fence a hyperpreset send uses, through
+        :func:`emu.hypersend.execute`: the slot is read and safety-copied
+        first, the 237 words are written, and all of them are read back.
+        Only a full agreement is reported as restored; a write that
+        errors, times out or disagrees leaves the slot uncertain and its
+        undo record is kept by the caller. Nothing is sent when the gate
+        is locked, when busy, or when the exchange cannot be acquired.
+        ``z`` is the confirmation, so this is not logged again; the caller
+        re-pushes the record on ``False``. The path is synthetic -- no
+        hardware claim is made for it.
+        """
+        refusal = self._editor.gate.refuse()
+        if refusal is not None:
+            self.notify_status(refusal, refused=True)
+            return False, refusal
+        if self._busy or not self._exchange.acquire(blocking=False):
+            self.notify_status("busy", refused=True)
+            return False, "busy"
+        worker = self._restore_hyperpreset_worker(index, words)
+        self._active_workers.add(id(worker))
+        try:
+            ok, sentence = cast(tuple[bool, str], await worker.wait())
+        except Exception as exc:  # WorkerFailed or an unexpected fault
+            ok, sentence = False, f"restore hyperpreset {index:03d}: {exc}"
+        finally:
+            self._active_workers.discard(id(worker))
+        self.notify_status(sentence, refused=not ok)
+        return ok, sentence
+
+    @work(thread=True)
+    def _restore_hyperpreset_worker(
+        self, index: int, words: tuple[int, ...]
+    ) -> tuple[bool, str]:
+        """Read, safety-copy, send and read back one hyperpreset (thread)."""
+        try:
+            with self._busy_gate:
+                target = hypersend.SendTarget(
+                    index=index,
+                    body=msg.to_words(list(words)),
+                    name="",
+                    source_label=banks.region("H-RAM").id,
+                )
+                outcome = hypersend.execute(
+                    self.device, (target,), directory=self._backup_dir()
+                )
+        except _BRIDGE_ERRORS as exc:
+            return False, f"restore hyperpreset {index:03d}: {exc}"
+        finally:
+            self._exchange.release()
+            try:
+                self._active_workers.discard(id(get_current_worker()))
+            except Exception:  # noqa: S110
+                pass
+        if index in outcome.sent:
+            return (
+                True,
+                f"restored hyperpreset {index:03d} "
+                f"(read back {msg.HYPERPRESET_WORDS}/"
+                f"{msg.HYPERPRESET_WORDS} words agree); "
+                f"safety copies in {outcome.backup_dir}",
+            )
+        reason = outcome.failures[0].reason if outcome.failures else "not sent"
+        return (
+            False,
+            f"restore hyperpreset {index:03d}: {reason}; the slot is "
+            "uncertain, so the undo record is kept",
+        )
 
     def _restore_midimap(self, index: int, words: tuple[int, ...]) -> bool:  # noqa: C901
         """Restore a whole map to ``index`` (one store).
@@ -4353,6 +4900,7 @@ class EmorphedApp(App[None]):
                     ChannelPresetChange,
                     MidimapChange,
                     PresetChange,
+                    HyperpresetChange,
                 ),
             )
             for c in newest
@@ -4377,6 +4925,7 @@ class EmorphedApp(App[None]):
         channel_presets = 0
         midimaps = 0
         presets = 0
+        hyperpresets = 0
         refusals: list[str] = []
         not_applied: list[Any] = []
         for position, record in enumerate(taken):
@@ -4443,10 +4992,37 @@ class EmorphedApp(App[None]):
                     not_applied.append(record)
                     if why:
                         refusals.append(why)
+            elif isinstance(change, HyperpresetChange):
+                try:
+                    ok, why = await self._restore_hyperpreset(
+                        change.index, change.words
+                    )
+                except asyncio.CancelledError:
+                    # Same rule as a preset restore: a cancelled z must not
+                    # lose the records plan() consumed. The write in flight
+                    # may still land, and repeating it is idempotent.
+                    not_applied.append(record)
+                    pending = not_applied + list(taken[position + 1 :])
+                    for lost in reversed(pending):
+                        self._undo_log.push(lost)
+                    raise
+                if ok:
+                    hyperpresets += 1
+                    self._note_live_preset_name(
+                        change.index,
+                        msg.decode_name(
+                            tuple(change.words)[: msg.NAME_CHARS]
+                        ).rstrip(),
+                        region_id="H-RAM",
+                    )
+                else:
+                    not_applied.append(record)
+                    if why:
+                        refusals.append(why)
         # Push back what was not applied, oldest-first.
         for record in reversed(not_applied):
             self._undo_log.push(record)
-        if self.favorites is not None or presets:
+        if self.favorites is not None or presets or hyperpresets:
             self._refill_keeping_place()
         parts = []
         if favourites:
@@ -4472,6 +5048,10 @@ class EmorphedApp(App[None]):
             parts.append(f"{midimaps} midimap{'s' if midimaps != 1 else ''}")
         if presets:
             parts.append(f"{presets} preset{'s' if presets != 1 else ''}")
+        if hyperpresets:
+            parts.append(
+                f"{hyperpresets} hyperpreset{'s' if hyperpresets != 1 else ''}"
+            )
         if parts:
             text = "undid " + ", ".join(parts)
             if not_applied:
