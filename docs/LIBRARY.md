@@ -12,6 +12,12 @@ live edit buffer and puts the buffer back when the library closes (see
 "Previewing"). What it does store, it can browse, search, annotate,
 deduplicate and erase.
 
+The library itself never writes a hyperpreset: `i` refuses a hyperpreset
+row and `db-send` plans preset bodies only (see "Hyperpresets: restore
+only, never from the library"). The one hyperpreset write in this build
+lives in the **main browser** -- `s` on a device backup envelope -- and is
+synthetic and unverified until a bench runs it.
+
 "Read-only" elsewhere in this project means **no instrument writes** outside
 those two. The library itself is a normal database: importing, capturing,
 rating, tagging and cleaning duplicates all write to it.
@@ -239,6 +245,64 @@ dump; the exact bodies are read only for the slots the mapping actually
 targets. That is the one place emorphed's protocol is cheaper than a whole-bank
 snapshot: names are free, bodies are not.
 
+### Hyperpresets: restore only, never from the library
+
+The library **holds** hyperpreset records -- capture, import, rating,
+duplicate detection -- and cannot write them:
+
+- `i` refuses a hyperpreset (or midimap) row outright: `load covers
+  presets only; a hyperpreset or midimap row has no P-RAM target`. There is
+  no hyperpreset load mapping.
+- `db-send` takes preset rows only (`--kind` defaults to `preset`), and a
+  hyperpreset row in the selection is refused by the planner; `db-file-send`
+  keeps the file's preset records and counts the non-preset records it
+  skipped (hyperpresets among them).
+
+The one hyperpreset write in this build is in the **main browser**, not the
+library: `s` on a device backup envelope (`B`) restores its hyperpreset
+records, and it is fenced like every other write:
+
+- **Bank or slot.** The region chooser restores every record of the chosen
+  region, or `i` narrows it to single slots. An `H-RAM` record goes back to
+  its own slot; an `H-CARD` record is mapped to the **matching H-RAM slot
+  by local number** (`H-CARD 005` → `H-RAM 005`), labelled `→ matching
+  H-RAM slots` in the chooser. Selecting both sources together is refused,
+  and so is a selection mixing hyperpresets with another stored type. The
+  card itself is **never written**; there is no card write path.
+- **Warnings and the gate.** The confirmation counts the slots, names the
+  file, adds `Card hyperpresets will be restored into matching H-RAM
+  slots` for a card source, and states the fence: every target is read and
+  safety-copied first, each write is read back, and an agreed one can be
+  undone with `z`. The write gate must be armed (`w`); a locked gate
+  refuses **before a byte is read or sent**.
+- **Read, copy, write, read back.** Every target is read and safety-copied
+  before the first write into a fresh, unique per-run directory under
+  `backups/safety/` (`pre-hyper-send-<unique>/`), as one per-slot
+  `H-RAM-NNN.json` envelope. Each run gets its own directory, so earlier
+  safety copies are not overwritten; a failed read or copy stops the run
+  with nothing written. Every write is then read back on all 237 words, and
+  the sweep stops at the first read-back that does not agree: only agreeing
+  writes are reported restored, the rest are counted `not restored`, and
+  only agreeing ones leave a `HyperpresetChange`.
+  `z` puts one slot back through the same fence; a write that fails, times
+  out or disagrees leaves the slot **uncertain**, says so, and keeps its
+  undo record for another press.
+- **References are not remapped.** The body goes back word for word: a
+  record moved from the card keeps the references its body stores, and
+  nothing repairs or rewrites them. That matches what "duplicate" means
+  above -- a hyperpreset is its literal record, not the content of what it
+  references.
+- **Synthetic, unverified.** The Hyperpreset Data frame is transcribed,
+  not measured, and the flow is exercised synthetically (`--demo` accepts
+  the write in memory and opens no port). The one-slot proof tool
+  `tools/bench_hyperpreset_write.py` is human-run -- it refuses without
+  `--yes` and a TTY -- and has **no recorded run**, so nothing here is a
+  hardware result. The open question is the `H-RAM hyperpreset write`
+  entry in `TODO.md`.
+
+The full walkthrough, with the exact status sentences, is the README's
+"Restoring hyperpresets" subsection under Backups.
+
 ## Previewing
 
 `l` (preview) loads the preset row under the cursor into the unit's **live
@@ -419,4 +483,7 @@ instrument and not an export of original input files.
 Proteus conversion, MidiQuest-native body decoding, bank building,
 dependency relocation and preset export. Original input files are
 untouched; keep them. A whole-bank restore is not offered: the send writes
-one body per row, and only to RAM.
+one body per row, and only to RAM. The library sends no hyperpreset at all
+(see above) -- hyperpresets go back only through the browser's
+device-envelope restore, which writes H-RAM only, never the card, and is
+synthetic until a bench runs it.

@@ -268,7 +268,11 @@ tags, notes, search, device info. Morpheus-specific:
   (`del`) -- is one `MidimapChange` record: one `z` restores the location's
   previous 360 words, and the restore is itself a store (backed up and read
   back). A second `z` does nothing. (The store was read back on hardware
-  2026-12-13; persistence across a power cycle is still the open step.)
+  2026-12-13; persistence across a power cycle is still the open step.) A
+  hyperpreset restore leaves one `HyperpresetChange` per slot that read
+  back agreeing; one `z` puts one slot back through the same read,
+  safety-copy, write and read-back fence, and a slot whose write failed
+  keeps its record on the log for another press.
 - **Editing a midimap.** `m` opens the current midimap's own parameters in a
   modal. The map's 360 words are grouped into its sections -- **Name**,
   **Channel 1** … **Channel 16**, and **Global / Effects** -- the `#`
@@ -362,7 +366,8 @@ A channel's selected preset is shown by name (`003 - Pad:BallHyvs`); `+`/`-` on 
 Keys (full set): arrows move (never sends anything); tab switches pane; `⏎`
 select on the unit (presets and hyperpresets; a midimap is made current
 over SysEx, behind a confirmation); `r` read names; `s` send a file to
- the RAM presets; `B` device backup (choose RAM/card regions and a single or
+ the RAM presets, or restore a backup envelope (preset, midimap or
+ hyperpreset -- see Backups); `B` device backup (choose RAM/card regions and a single or
  per-region JSON file); `m` midimap edit; `w` write gate; `/` search; `[`/`]`/`c`
 channel; `d` device ID; `f` favourite; `v` favourites view; `t`/`n`
 tags/note; `*` rating; `V` rating filter; `z`/`Z` undo; `k` kind view; `L`
@@ -424,17 +429,71 @@ a gate, a safety copy and a read-back. The browser's `s` also accepts one
 of emorphed's own `.json` backup envelopes: a preset envelope goes through
 the same send, and a midimap envelope is stored to its recorded M-RAM
 location behind the gate, a fresh safety copy of the target and a
-read-back; `z` undoes either. A whole-bank restore from an envelope is not
-offered.
+read-back; `z` undoes either. A whole-bank restore from one of those
+envelopes is not offered; a *device* envelope restores by region or slot,
+as the next paragraph and the subsection after it describe.
 
 The TUI's `B` device backup reads any checked combination of RAM and card
 presets, hyperpresets and midimaps. It can write one JSON device envelope or
 one envelope per selected region, using the chosen directory and base name.
-Pressing `s` on a device envelope opens its records so one P-RAM preset or
-M-RAM midimap can be restored through the normal safety-copy and read-back
-fence. Card presets and midimaps are source data and are mapped to matching
-RAM slots; the card itself is never written. Hyperpreset records remain
-read-only because this build has no hyperpreset write path.
+Pressing `s` on a device envelope opens its records so a P-RAM preset, an
+M-RAM midimap or an H-RAM hyperpreset can be restored through the normal
+safety-copy and read-back fence. Card presets, hyperpresets and midimaps
+are source data and are mapped to matching RAM slots; the card itself is
+never written.
+
+### Restoring hyperpresets (synthetic, unverified)
+
+Hyperpreset records in a device envelope -- a `B` backup, or a hyperpreset
+safety copy, which is the same kind of file -- restore **bank by bank or
+slot by slot** behind the fence every emorphed write uses:
+
+- **Region first, and the card is only a source.** The chooser lists
+  `H-RAM` as `RAM hyperpresets (128) (writable)` and `H-CARD` as
+  `Card hyperpresets (128) → matching H-RAM slots`, preferring the RAM
+  source when the envelope holds both; selecting both together is refused
+  (`restore refused: choose either H-RAM or H-CARD for hyperpresets; card
+  data maps to the matching RAM slots`) and the choice is offered again.
+  `i` in that chooser narrows the run to single slots; the default
+  restores every record of the chosen region. One stored type is restored
+  at a time -- a selection mixing hyperpresets with presets or midimaps is
+  refused.
+- **The confirmation names the damage.** It counts the H-RAM slots and
+  names the file, adds `Card hyperpresets will be restored into matching
+  H-RAM slots` for a card source, and states the fence: every target is
+  read and safety-copied first, each write is read back, and an agreed one
+  can be undone with `z`. The write gate must be armed (`w`); a locked
+  gate refuses **before a byte is read or sent**.
+- **The target is a slot, never a program.** A record restores to `H-RAM`
+  and its local number -- `H-RAM 005` back to `H-RAM 005`, `H-CARD 005`
+  into the **matching H-RAM slot**. Nothing is written to the card: there
+  is no card write path, and a record outside H-RAM 0-127 is refused.
+- **The body goes back word for word.** What the record stores is written
+  as recorded: **references inside it are not remapped or repaired** by
+  the card-to-RAM mapping, so a record moved off the card still points
+  where its body says, not where the mapping put it.
+- **Read, copy, write, read back -- and stop at the first doubt.** Every
+  target is read and safety-copied before the first write into a fresh,
+  unique per-run directory under `backups/safety/`
+  (`pre-hyper-send-<unique>/`), as one per-slot `H-RAM-NNN.json` envelope.
+  Each run gets its own directory, so earlier safety copies are not
+  overwritten; a failed read or copy refuses the run with nothing written.
+  Each write is then read back on all 237 words, and the sweep stops at the
+  first read-back that does not agree: only agreeing writes are reported
+  restored and leave an undo record; the rest are counted `not restored`.
+- **`z` undoes one hyperpreset at a time**, through the same fence -- read,
+  safety copy, write, read back. A write that fails, times out or
+  disagrees leaves the slot **uncertain**, which the status says, and keeps
+  its undo record on the log for another press.
+
+**None of this has been run against a unit.** The Hyperpreset Data frame
+is transcribed, not measured; the flow is exercised synthetically
+(`--demo` accepts the write in memory and opens no port); and the one-slot
+proof tool `tools/bench_hyperpreset_write.py` is human-run -- it refuses
+without `--yes` and a TTY -- with **no run recorded**. The open question
+is the `H-RAM hyperpreset write` entry in `TODO.md`; until a human records
+bench results this path stays synthetic and nothing here is a hardware
+result.
 
 ## The bench, real hardware
 
@@ -469,6 +528,14 @@ was settled separately, by the human-attended
   the preview audition are the two sound-makers, and there is no whole-bank
   restore or export. Midimap *parameters* can also be written, only behind
   the gate, after a backup and with a read-back (TODO item 6).
+- **Hyperpreset restore is synthetic, and H-RAM only.** The one
+  hyperpreset write in this build is `s` on a device envelope -- bank or
+  slot -- and the `z` that undoes it: H-RAM slots only, card records
+  mapped into the matching RAM slots, the card itself never written, and
+  the references a body stores written as recorded -- never remapped or
+  repaired. The frame is transcribed, the flow is exercised synthetically,
+  and `tools/bench_hyperpreset_write.py` has no recorded run, so none of
+  it is verified on hardware (see Backups above).
 - **A preview writes the edit buffer, not a stored slot.** `l` loads one
   preset into the unit's live edit-buffer parameters (8192-8469) and reads
   every word back; nothing is stored and the buffer is restored when the
