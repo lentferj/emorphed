@@ -178,6 +178,16 @@ _BRIDGE_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+#: A RAM region and the card region whose records map onto its slots, with
+#: the noun the interface uses for that kind. Only one side of each pair may
+#: be restored at a time.
+_RESTORE_SOURCE_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("P-RAM", "P-CARD", "preset"),
+    ("H-RAM", "H-CARD", "hyperpreset"),
+    ("M-RAM", "M-CARD", "midimap"),
+)
+
+
 @dataclass(frozen=True)
 class FavouriteChange:
     bank_id: str
@@ -2693,11 +2703,24 @@ class EmorphedApp(App[None]):
                     "a all · n none · esc cancel"
                 ),
                 individual_action=True,
+                message=message or self._restore_heads_up(present),
             ),
             lambda result: self._device_restore_types_chosen(
-                path, records_in_file, result, message
+                path, records_in_file, result
             ),
         )
+
+    @staticmethod
+    def _restore_heads_up(present: set[str]) -> str:
+        """Tell the user, inside the chooser, that a RAM/card pair clashes."""
+        for ram, card, label in _RESTORE_SOURCE_PAIRS:
+            if ram in present and card in present:
+                return (
+                    f"This file holds {ram} and {card} {label}s. Mark only "
+                    f"one: card data maps to the matching RAM slots, so both "
+                    f"cannot be restored together."
+                )
+        return ""
 
     @staticmethod
     def _default_restore_regions(present: set[str]) -> tuple[str, ...]:
@@ -2729,24 +2752,21 @@ class EmorphedApp(App[None]):
         path: str,
         records_in_file: Sequence[bkmod.DeviceRestoreRecord],
         result: MultiSelectResult | None,
-        message: str = "",
     ) -> None:
-        if message:
-            self.notify_status(message, refused=True)
         if result is None:
             self.notify_status("restore cancelled; nothing sent")
             return
         selected_regions = {str(region) for region in result.selected}
         conflict = self._restore_source_conflict(selected_regions)
         if conflict is not None:
-            # Show the conflict message immediately, then re-offer the
-            # region selection.
+            # Re-offer the region choice with the refusal shown inside it:
+            # the status line sits behind the modal and cannot be seen.
             self.notify_status(conflict, refused=True)
             self._offer_device_backup_record(
                 path,
                 records_in_file,
                 selected=tuple(sorted(selected_regions)),
-                message="",
+                message=conflict,
             )
             return
         records = tuple(
@@ -2954,6 +2974,8 @@ class EmorphedApp(App[None]):
             return
         card_note = (
             "Card hyperpresets will be restored into matching H-RAM slots.\n"
+            "Preset references inside each hyperpreset are written "
+            "as recorded, not remapped.\n"
             if "H-CARD" in sources
             else ""
         )
@@ -3036,11 +3058,7 @@ class EmorphedApp(App[None]):
 
     @staticmethod
     def _restore_source_conflict(regions: set[str]) -> str | None:
-        for ram, card, label in (
-            ("P-RAM", "P-CARD", "preset"),
-            ("H-RAM", "H-CARD", "hyperpreset"),
-            ("M-RAM", "M-CARD", "midimap"),
-        ):
+        for ram, card, label in _RESTORE_SOURCE_PAIRS:
             if ram in regions and card in regions:
                 return (
                     "restore refused: choose either "

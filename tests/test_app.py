@@ -3184,6 +3184,82 @@ class TestHyperpresetRestoreFromDeviceBundle:
             # H-CARD 5 maps to H-RAM 5
             assert device.read_hyperpreset(5) == messages.from_words(body)
 
+    async def test_h_card_restore_warns_references_not_remapped(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """An H-CARD confirmation warns its references are not remapped."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "Card Warn Hyper", seed=101)
+        path = tmp_path / "device-h-card-warn.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-CARD", 5, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            prompt = str(cast(Any, app.screen).prompt_text)
+            assert (
+                "Preset references inside each hyperpreset are written "
+                "as recorded, not remapped." in prompt
+            )
+            await pilot.press("escape")
+            await pilot.pause()
+            assert device.hyperpreset_writes == []
+
+    async def test_h_ram_restore_does_not_warn_references_not_remapped(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """An H-RAM-only confirmation carries no such warning."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        body = fx.body_for(banks.Kind.HYPERPRESET, "RAM Warn Hyper", seed=102)
+        path = tmp_path / "device-h-ram-no-warn.json"
+        bk.save_device(
+            (bk.DeviceBackupItem("H-RAM", 3, banks.Kind.HYPERPRESET, body),),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("i")
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            prompt = str(cast(Any, app.screen).prompt_text)
+            assert (
+                "Preset references inside each hyperpreset are written "
+                "as recorded, not remapped." not in prompt
+            )
+            await pilot.press("escape")
+            await pilot.pause()
+            assert device.hyperpreset_writes == []
+
     async def test_h_ram_and_h_card_conflict_is_refused(
         self,
         app: EmorphedApp,
@@ -3231,6 +3307,123 @@ class TestHyperpresetRestoreFromDeviceBundle:
             assert "choose either H-RAM or H-CARD for hyperpresets" in str(
                 status.render()
             )
+
+    async def test_ram_and_card_heads_up_is_shown_in_the_chooser(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """A file holding both sources says so before anything is pressed."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        ram_body = fx.body_for(banks.Kind.HYPERPRESET, "RAM Hyper", seed=1)
+        card_body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=2)
+        path = tmp_path / "device-heads-up.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    "H-RAM", 3, banks.Kind.HYPERPRESET, ram_body
+                ),
+                bk.DeviceBackupItem(
+                    "H-CARD", 3, banks.Kind.HYPERPRESET, card_body
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            heads_up = str(
+                app.screen.query_one("#multi-select-message", Static).render()
+            )
+            assert "This file holds H-RAM and H-CARD hyperpresets" in heads_up
+            assert "Mark only one" in heads_up
+
+    async def test_refused_ram_and_card_choice_is_shown_inside_the_chooser(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """The refusal is written inside the dialog, not behind it."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        ram_body = fx.body_for(banks.Kind.HYPERPRESET, "RAM Hyper", seed=1)
+        card_body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=2)
+        path = tmp_path / "device-refused.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    "H-RAM", 3, banks.Kind.HYPERPRESET, ram_body
+                ),
+                bk.DeviceBackupItem(
+                    "H-CARD", 3, banks.Kind.HYPERPRESET, card_body
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            shown = str(
+                app.screen.query_one("#multi-select-message", Static).render()
+            )
+            assert "choose either H-RAM or H-CARD for hyperpresets" in shown
+
+    async def test_up_and_down_arrows_move_between_choices(
+        self,
+        app: EmorphedApp,
+        device: DemoDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+    ) -> None:
+        """Arrow keys move the focus as Tab does, in both directions."""
+        monkeypatch.setattr("emu.backup.default_dir", lambda: str(tmp_path))
+        ram_body = fx.body_for(banks.Kind.HYPERPRESET, "RAM Hyper", seed=1)
+        card_body = fx.body_for(banks.Kind.HYPERPRESET, "Card Hyper", seed=2)
+        path = tmp_path / "device-arrows.json"
+        bk.save_device(
+            (
+                bk.DeviceBackupItem(
+                    "H-RAM", 3, banks.Kind.HYPERPRESET, ram_body
+                ),
+                bk.DeviceBackupItem(
+                    "H-CARD", 3, banks.Kind.HYPERPRESET, card_body
+                ),
+            ),
+            device_id=device.device_id,
+            path=str(path),
+            source="test fixture",
+        )
+        app._gate.toggle()
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._send_file_picked(str(path))
+            await pilot.pause()
+            assert isinstance(app.screen, MultiSelectScreen)
+            assert app.focused is not None
+            assert app.focused.id == "multi-select-0"
+            await pilot.press("down")
+            await pilot.pause()
+            assert app.focused.id == "multi-select-1"
+            await pilot.press("up")
+            await pilot.pause()
+            assert app.focused.id == "multi-select-0"
 
     async def test_hyperpreset_restore_refused_when_gate_locked(
         self,

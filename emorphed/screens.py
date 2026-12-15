@@ -270,6 +270,11 @@ class MultiSelectScreen(ModalScreen[MultiSelectResult | None]):
     MultiSelectScreen .hint {
         color: $text-muted;
     }
+    MultiSelectScreen .message {
+        color: $warning;
+        height: auto;
+        margin-bottom: 1;
+    }
     """
 
     BINDINGS: ClassVar[list[Any]] = [
@@ -279,9 +284,11 @@ class MultiSelectScreen(ModalScreen[MultiSelectResult | None]):
         Binding("n", "select_none", "Select none"),
         Binding("i", "single_slots", "Choose single slots"),
         Binding("enter", "confirm", "Confirm", priority=True),
+        Binding("up", "focus_previous_choice", "Previous", priority=True),
+        Binding("down", "focus_next_choice", "Next", priority=True),
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 -- one knob per dialog option
         self,
         title: str,
         choices: tuple[tuple[Any, str], ...],
@@ -289,6 +296,7 @@ class MultiSelectScreen(ModalScreen[MultiSelectResult | None]):
         selected: tuple[Any, ...] | None = None,
         hint: str = "space mark/unmark · a all · n none · enter continue",
         individual_action: bool = False,
+        message: str = "",
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -301,10 +309,19 @@ class MultiSelectScreen(ModalScreen[MultiSelectResult | None]):
         )
         self._hint = hint
         self._individual_action = individual_action
+        #: A line shown inside the dialog: a refusal, or a heads-up. The
+        #: status line sits behind this modal, so it cannot carry one.
+        self._message = message
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Label(self._title)
+            if self._message:
+                yield Static(
+                    self._message,
+                    classes="message",
+                    id="multi-select-message",
+                )
             with ScrollableContainer(id="multi-select-list"):
                 for index, (key, label) in enumerate(self._choices):
                     yield Checkbox(
@@ -353,6 +370,14 @@ class MultiSelectScreen(ModalScreen[MultiSelectResult | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+    def action_focus_previous_choice(self) -> None:
+        """Up arrow: move the focus to the previous checkbox."""
+        self.focus_previous(Checkbox)
+
+    def action_focus_next_choice(self) -> None:
+        """Down arrow: move the focus to the next checkbox."""
+        self.focus_next(Checkbox)
 
 
 class KeyHints(_LibraryKeyHints):
