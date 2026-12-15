@@ -58,6 +58,7 @@ __all__ = [
     "CURRENT_MIDIMAP",
     "EMU_ID",
     "HYPERPRESET_DATA_BYTES",
+    "HYPERPRESET_WORDS",
     "MIDIMAP_DATA_BYTES",
     "MIDI_MODE",
     "MIDI_MODE_MULTI",
@@ -78,6 +79,7 @@ __all__ = [
     "encode_name",
     "frame",
     "from_words",
+    "hyperpreset_data",
     "hyperpreset_list_request",
     "hyperpreset_request",
     "master_data_request",
@@ -137,6 +139,11 @@ MIDIMAP_DATA_BYTES = 730
 #: A preset body in fourteen-bit words: the whole frame less the header
 #: and the checksum/fence pair, which are not body (566 - 10 = 556 bytes).
 PRESET_WORDS = (PRESET_DATA_BYTES - 10) // 2
+
+#: A hyperpreset body in fourteen-bit words: the whole frame less the
+#: header and the checksum/fence pair, which are not body
+#: (484 - 10 = 474 bytes).
+HYPERPRESET_WORDS = (HYPERPRESET_DATA_BYTES - 10) // 2
 
 
 #: Master-parameter numbers, from the Operation Manual's parameter table
@@ -654,6 +661,54 @@ def preset_data(
             product,
             device,
             Command.PRESET_DATA,
+            *head,
+            *body,
+            checksum(body),
+            SYSEX_END,
+        ]
+    )
+
+
+def hyperpreset_data(
+    words: Sequence[int],
+    number: int,
+    *,
+    device: int = 0,
+    product: int = MORPHEUS_ID,
+) -> bytes:
+    """One ``Hyperpreset Data`` frame, ``F0 18 0C dd 45 01 nn 0n ... cs F7``.
+
+    ``words`` is the 237-word (474-byte) body, preserved raw: each word
+    is encoded by :func:`to_words`, which checks the signed fourteen-bit
+    range, and no field is decoded here. The number is fourteen bits,
+    least significant seven bits first. Sending the frame would write
+    the hyperpreset at ``number``, erasing what is there; the caller
+    must have taken a backup first and must not aim it at a region that
+    is not writable. This mirrors :func:`preset_data`; the command and
+    the body width are the only differences.
+
+    The frame facts are derived from the Edisyn cross-check and this
+    module's existing parser (``Command.SIZES`` / ``_NUMBERED``), not
+    verified against hardware.
+    """
+    if len(words) != HYPERPRESET_WORDS:
+        raise ProtocolError(
+            f"a hyperpreset body is {HYPERPRESET_WORDS} words; "
+            f"got {len(words)}"
+        )
+    if not 0 <= number <= 0x3FFF:
+        raise ProtocolError(f"{number} does not fit in fourteen bits")
+    if not 0 <= device <= 15:
+        raise ProtocolError(f"device ID {device} is outside 0-15")
+    body = to_words(words)
+    head = [0x01, number & 0x7F, (number >> 7) & 0x7F]
+    return bytes(
+        [
+            SYSEX_START,
+            EMU_ID,
+            product,
+            device,
+            Command.HYPERPRESET_DATA,
             *head,
             *body,
             checksum(body),

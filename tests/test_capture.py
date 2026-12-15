@@ -154,6 +154,16 @@ class _FakeDevice:
         """Record a preset write; the capture tests never call this."""
         self.calls.append(("send_preset", index))
 
+    def send_hyperpreset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None:
+        """Record a hyperpreset write; the capture tests never call this.
+
+        Present only to satisfy the expanded ``Device`` protocol. It does
+        no I/O and holds no body -- a stray call shows up in ``calls``.
+        """
+        self.calls.append(("send_hyperpreset", index))
+
     def read_hyperpreset(
         self, index: int, *, timeout: float | None = None
     ) -> list[int]:

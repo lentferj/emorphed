@@ -55,6 +55,7 @@ __all__ = [
     "VIEW_LABEL",
     "DeviceBackupRequest",
     "DeviceBackupScreen",
+    "HyperSendProgressScreen",
     "KeyHints",
     "MidimapPickerScreen",
     "MultiSelectResult",
@@ -942,6 +943,190 @@ class PreviewProgressScreen(ModalScreen[None]):
             line = f"{label} · {self._done}/{self._total}"
         with contextlib.suppress(Exception):
             self.query_one("#preview-line", Static).update(line)
+
+    def action_request_cancel(self) -> None:
+        """Ask the worker to stop; stay mounted until it actually does."""
+        if self._cancelling:
+            return
+        self._cancelling = True
+        self.cancel.set()
+        self._show()
+
+    def on_key(self, event: Any) -> None:
+        """Stop every key the screen below would otherwise act on."""
+        event.stop()
+        if event.key in ("escape", "q"):
+            self.action_request_cancel()
+
+
+#: How each phase of :mod:`emu.hypersend` reads in the popup. The phase
+#: names are that module's progress callback's; the sentences are the
+#: interface's.
+_HYPERSEND_PHASES = {
+    "reading": "reading the slot it will replace",
+    "copying": "saving a safety copy",
+    "writing": "writing and reading back",
+}
+
+#: The one region a hyperpreset send targets. The screen names slots by
+#: their region-local number, never by a program change.
+_HYPERSEND_REGION_ID = "H-RAM"
+
+
+def _hyper_slot(index: Any) -> str:
+    """A hyperpreset index as the interface names it: ``H-RAM 003``."""
+    try:
+        number = int(index) - banks.region(_HYPERSEND_REGION_ID).first
+    except (TypeError, ValueError):
+        return str(index)
+    return f"{_HYPERSEND_REGION_ID} {number:03d}"
+
+
+class HyperSendProgressScreen(ModalScreen[None]):
+    """Progress for one hyperpreset send, with a cooperative cancel.
+
+    A hyperpreset send reads every target, saves a safety copy of each,
+    then writes and reads each back. The sweep stops at the first
+    uncertain write, so the screen keeps one counter per phase -- a
+    finished phase is evidence, not something the next phase erases --
+    and reports the slots the send marked uncertain or never attempted
+    when the outcome supplies them.
+
+    Every key is stopped, so a second ``i`` or a cursor move cannot reach
+    the library under the dialog while a write is in flight. The worker
+    checks :attr:`cancel` between slots; the dialog stays mounted until
+    it actually stops.
+    """
+
+    DEFAULT_CSS = """
+    HyperSendProgressScreen { align: center middle; background: $surface; }
+    HyperSendProgressScreen > Vertical {
+        width: 76%; height: auto; border: thick $accent;
+        background: $surface; padding: 1 2;
+    }
+    HyperSendProgressScreen .hint { color: $text-muted; }
+    HyperSendProgressScreen .state { color: $warning; height: auto; }
+    """
+
+    BINDINGS: ClassVar[list[Any]] = [
+        Binding("escape", "request_cancel", "Cancel"),
+        Binding("q", "request_cancel", "Cancel"),
+    ]
+
+    def __init__(self, planned: int, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        #: The send's cooperative stop. The worker checks it between
+        #: slots; it never closes a port underneath a frame.
+        self.cancel = threading.Event()
+        self._planned = planned
+        #: One counter per phase the sweep runs in: the safety read, the
+        #: safety copy and the write/read-back loop. All three stay on
+        #: screen, so a finished phase does not erase its own evidence.
+        self._done = {"reading": 0, "copying": 0, "writing": 0}
+        self._failures = 0
+        self._phase: str | None = None
+        self._slot: int | None = None
+        #: The outcome's fields, each ``None`` until the worker supplies
+        #: it, so a partial report never claims a slot was unattempted.
+        self._sent: tuple[int, ...] | None = None
+        self._uncertain: tuple[int, ...] | None = None
+        self._unattempted: tuple[int, ...] | None = None
+        self._outcome_cancelled = False
+        self._cancelling = False
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label("", id="hypersend-title")
+            yield Static("", id="hypersend-slot")
+            yield Static("", id="hypersend-counts")
+            yield Static("", id="hypersend-state", classes="state")
+            yield Static(
+                "safety read → safety copy → write and read back · "
+                "replaces the stored hyperpreset · "
+                "esc/q cancels between slots",
+                id="hypersend-hint",
+                classes="hint",
+            )
+
+    def on_mount(self) -> None:
+        self._show()
+
+    def update_progress(
+        self,
+        index: int,
+        done: int,
+        total: int,
+        *,
+        failures: int = 0,
+        phase: str = "writing",
+    ) -> None:
+        """The worker's main-thread report, in ``emu.hypersend``'s shape."""
+        self._slot = index
+        if total > 0:
+            self._planned = total
+        if phase in self._done:
+            self._done[phase] = done
+        self._phase = phase
+        self._failures = failures
+        self._show()
+
+    def set_outcome(self, outcome: Any) -> None:
+        """Show what the sweep did, including what it never attempted.
+
+        ``outcome`` is :class:`emu.hypersend.SendOutcome` by duck type:
+        ``sent``, ``uncertain``, ``unattempted`` and ``cancelled``. A
+        field the object does not carry stays unclaimed; nothing is
+        inferred from its absence.
+        """
+        sent = getattr(outcome, "sent", None)
+        uncertain = getattr(outcome, "uncertain", None)
+        unattempted = getattr(outcome, "unattempted", None)
+        self._sent = None if sent is None else tuple(sent)
+        self._uncertain = None if uncertain is None else tuple(uncertain)
+        self._unattempted = None if unattempted is None else tuple(unattempted)
+        self._outcome_cancelled = bool(getattr(outcome, "cancelled", False))
+        self._show()
+
+    def _state_text(self) -> str:
+        lines: list[str] = []
+        if self._sent is not None:
+            names = ", ".join(_hyper_slot(item) for item in self._sent)
+            lines.append(f"sent: {names or 'none'}")
+        if self._uncertain:
+            names = ", ".join(_hyper_slot(item) for item in self._uncertain)
+            lines.append(
+                f"uncertain: {names} — the read-back did not agree, so "
+                f"the slot is not counted as sent"
+            )
+        if self._unattempted:
+            names = ", ".join(_hyper_slot(item) for item in self._unattempted)
+            lines.append(f"unattempted: {names}")
+        if self._outcome_cancelled:
+            lines.append("cancelled: the sweep stopped where it was")
+        return "\n".join(lines)
+
+    def _show(self) -> None:
+        state = " · cancelling…" if self._cancelling else ""
+        done = self._done
+        if self._phase is None:
+            slot = "waiting for the first request…"
+        else:
+            label = _HYPERSEND_PHASES.get(self._phase, self._phase)
+            slot = f"{label} · {_hyper_slot(self._slot)}"
+        with contextlib.suppress(Exception):
+            self.query_one("#hypersend-title", Label).update(
+                f"Writing {self._planned} hyperpreset(s) to RAM"
+            )
+            self.query_one("#hypersend-slot", Static).update(slot)
+            self.query_one("#hypersend-counts", Static).update(
+                f"read {done['reading']}/{self._planned} · "
+                f"safety copied {done['copying']}/{self._planned}\n"
+                f"written {done['writing']}/{self._planned} · "
+                f"{self._failures} failed{state}"
+            )
+            self.query_one("#hypersend-state", Static).update(
+                self._state_text()
+            )
 
     def action_request_cancel(self) -> None:
         """Ask the worker to stop; stay mounted until it actually does."""

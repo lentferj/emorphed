@@ -554,6 +554,51 @@ class MorpheusBridge:
         frame = m.preset_data(words, number=index, device=self.device_id)
         self._out.send_message(list(frame))
 
+    def send_hyperpreset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None:
+        """Send one Hyperpreset Data frame (0x45).
+
+        **This replaces the stored hyperpreset.** ``index`` is the
+        kind-specific SysEx index :meth:`read_hyperpreset` uses
+        (0-127 RAM, 128-255 card). Only H-RAM -- the region
+        :mod:`emu.banks` marks writable -- is accepted: H-CARD and
+        every index outside 0-255 are refused before a byte is sent.
+        ``words`` must be the 237-word hyperpreset body; a body of any
+        other width, or a word outside the fourteen-bit range, is
+        refused before a byte is sent. Sending erases what is at that
+        index, and a backup must have been taken first -- that is the
+        caller's job, and nothing here does it. There is no reply to
+        wait for, so ``timeout`` is accepted for symmetry with
+        :meth:`send_preset` and is unused.
+        """
+        try:
+            region = banks.region_for(banks.Kind.HYPERPRESET, index)
+        except LookupError as exc:
+            raise m.ProtocolError(
+                f"hyperpreset {index!r} is outside H-RAM (0-127) and "
+                f"H-CARD (128-255); only H-RAM can be sent"
+            ) from exc
+        if region.id != "H-RAM" or not region.writable:
+            raise m.ProtocolError(
+                f"hyperpreset {index} is in {region.id}, which is not "
+                f"writable here: only H-RAM can be replaced"
+            )
+        try:
+            width = len(words)
+        except TypeError as exc:
+            raise m.ProtocolError(
+                "a hyperpreset body is "
+                f"{m.HYPERPRESET_WORDS} words; got a body with no length"
+            ) from exc
+        if width != m.HYPERPRESET_WORDS:
+            raise m.ProtocolError(
+                f"a hyperpreset body is {m.HYPERPRESET_WORDS} words; "
+                f"got {width}"
+            )
+        frame = m.hyperpreset_data(words, number=index, device=self.device_id)
+        self._out.send_message(list(frame))
+
     def read_parameter(self, param: int) -> int | None:
         """Read one parameter's live value via a Parameter Request (0x02).
 

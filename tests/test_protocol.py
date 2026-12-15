@@ -331,6 +331,118 @@ class TestMidimapRequestBytes:
         assert m.midimap_request(16) == bytes.fromhex("f0180c00461000f7")
 
 
+class TestHyperpresetDataFrame:
+    """Hyperpreset Data (0x45), derived from Edisyn / the existing
+    parser -- not hardware verified. 484 bytes, 237 words."""
+
+    @staticmethod
+    def _words() -> list[int]:
+        return [(i * 37) & 0x3FFF for i in range(237)]
+
+    def test_word_count_constant(self) -> None:
+        assert m.HYPERPRESET_WORDS == 237
+        assert m.HYPERPRESET_DATA_BYTES == 484
+
+    def test_exact_frame_header_body_and_checksum(self) -> None:
+        words = self._words()
+        frame = m.hyperpreset_data(words, 5, device=2)
+        assert len(frame) == m.HYPERPRESET_DATA_BYTES == 484
+        assert frame[:5] == bytes(
+            [
+                m.SYSEX_START,
+                m.EMU_ID,
+                m.MORPHEUS_ID,
+                2,
+                m.Command.HYPERPRESET_DATA,
+            ]
+        )
+        assert frame[4] == 0x45
+        assert frame[5] == 0x01  # data-format version
+        assert frame[6] == 5  # number, low seven bits first
+        assert frame[7] == 0
+        assert frame[8:-2] == m.to_words(words)
+        assert frame[-2] == m.checksum(frame[8:-2])
+        assert frame[-2] == m.checksum(m.to_words(words))
+        assert frame[-1] == m.SYSEX_END
+        assert all(byte <= 0x7F for byte in frame[1:-1])
+
+    def test_number_is_low_seven_first(self) -> None:
+        words = self._words()
+        cases = [
+            (0, (0x00, 0x00)),
+            (127, (0x7F, 0x00)),
+            (128, (0x00, 0x01)),
+            (255, (0x7F, 0x01)),
+            (0x3FFF, (0x7F, 0x7F)),
+        ]
+        for number, expected in cases:
+            frame = m.hyperpreset_data(words, number)
+            assert (frame[6], frame[7]) == expected
+
+    def test_keyword_number_matches_positional(self) -> None:
+        words = self._words()
+        assert m.hyperpreset_data(words, number=5) == m.hyperpreset_data(
+            words, 5
+        )
+
+    def test_signed_and_boundary_words_are_preserved_raw(self) -> None:
+        words = [-0x2000, -1, 0, 1, 0x1FFF, 0x3FFF] + [0] * (237 - 6)
+        frame = m.hyperpreset_data(words, 300)
+        assert frame[8:-2] == m.to_words(words)
+        packet = m.parse(frame)
+        assert packet is not None
+        assert packet.words()[:6] == [w & 0x3FFF for w in words[:6]]
+        assert m.signed(packet.words()[0]) == -0x2000
+        assert m.signed(packet.words()[1]) == -1
+
+    def test_round_trips_through_parse(self) -> None:
+        words = self._words()
+        frame = m.hyperpreset_data(words, 300, device=15)
+        packet = m.parse(frame)
+        assert packet is not None
+        assert packet.device == 15
+        assert packet.command == m.Command.HYPERPRESET_DATA
+        assert packet.version == 1
+        assert packet.number == 300
+        assert packet.body == m.to_words(words)
+        assert packet.words() == words
+
+    def test_default_ids_and_explicit_product(self) -> None:
+        words = self._words()
+        frame = m.hyperpreset_data(words, 0)
+        assert frame[2] == m.MORPHEUS_ID
+        assert frame[3] == 0
+        proteus = m.hyperpreset_data(words, 0, product=m.PROTEUS_ID)
+        assert proteus[2] == m.PROTEUS_ID
+        assert len(proteus) == 484
+
+    def test_wrong_word_count_is_refused(self) -> None:
+        for count in (0, 236, 238):
+            with pytest.raises(m.ProtocolError, match="237 words"):
+                m.hyperpreset_data([0] * count, 0)
+
+    def test_number_outside_fourteen_bits_is_refused(self) -> None:
+        words = self._words()
+        for number in (-1, 0x4000):
+            with pytest.raises(m.ProtocolError, match="fourteen bits"):
+                m.hyperpreset_data(words, number)
+
+    def test_device_outside_wire_range_is_refused(self) -> None:
+        words = self._words()
+        for device in (-1, 16):
+            with pytest.raises(m.ProtocolError, match="device ID"):
+                m.hyperpreset_data(words, 0, device=device)
+
+    def test_word_outside_signed_range_is_refused(self) -> None:
+        words = self._words()
+        words[0] = -0x2001
+        with pytest.raises(m.ProtocolError, match="fourteen-bit word"):
+            m.hyperpreset_data(words, 0)
+        words[0] = 0x4000
+        with pytest.raises(m.ProtocolError, match="fourteen-bit word"):
+            m.hyperpreset_data(words, 0)
+
+
 def _midimap_dump(index: int, words: list[int], device: int = 0) -> bytes:
     body = m.to_words(words)
     head = [1, index & 0x7F, (index >> 7) & 0x7F]

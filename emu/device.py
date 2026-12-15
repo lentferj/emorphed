@@ -74,6 +74,10 @@ class Device(Protocol):
         self, index: int, words: Any, *, timeout: float | None = None
     ) -> None: ...
 
+    def send_hyperpreset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None: ...
+
     def write_parameter(
         self, param: int, value: int, *, timeout: float | None = None
     ) -> None: ...

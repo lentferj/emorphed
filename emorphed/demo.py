@@ -214,6 +214,14 @@ class DemoDevice:
         #: The words a written preset slot now holds, keyed by index; a
         #: slot never written answers from the generator below.
         self.preset_overrides: dict[int, list[int]] = {}
+        #: Hyperpresets written through :meth:`send_hyperpreset`, in
+        #: order: (index, words). ``read_hyperpreset`` answers from
+        #: these afterwards, so a demo send can be read back like a
+        #: real one.
+        self.hyperpreset_writes: list[tuple[int, list[int]]] = []
+        #: The words a written hyperpreset slot now holds, keyed by
+        #: index; a slot never written answers from the generator.
+        self.hyperpreset_overrides: dict[int, list[int]] = {}
         #: The *scratch* midimap edits land in: a parameter write (command
         #: 0x03) edits this, so the live read (command 0x02,
         #: :meth:`read_parameter`) sees the new value. It starts as a
@@ -338,6 +346,9 @@ class DemoDevice:
             )
         for region in self._regions(banks.Kind.HYPERPRESET):
             if region.first <= index <= region.last:
+                override = self.hyperpreset_overrides.get(index)
+                if override is not None:
+                    return list(override)
                 number = index - region.first
                 words = m.encode_name(demo_name(region.id, number))
                 words.extend(
@@ -352,6 +363,52 @@ class DemoDevice:
             f"no hyperpreset {index}: a request for a card region is "
             f"ignored outright when no card is fitted"
         )
+
+    def send_hyperpreset(
+        self, index: int, words: Any, *, timeout: float | None = None
+    ) -> None:
+        """Accept a Hyperpreset Data write into the in-memory demo slot.
+
+        The same bounds the real bridge makes: only H-RAM -- the
+        region :mod:`emu.banks` marks writable -- can be replaced,
+        and the body must be the 237-word hyperpreset body with every
+        word in the fourteen-bit range. A refused write changes
+        nothing, recorded or stored. Nothing here touches a port or
+        a file, so ``--demo`` stays port-free.
+        """
+        self._tick()
+        try:
+            region = banks.region_for(banks.Kind.HYPERPRESET, index)
+        except LookupError as exc:
+            raise m.ProtocolError(
+                f"hyperpreset {index!r} is outside H-RAM (0-127) and "
+                f"H-CARD (128-255); only H-RAM can be sent"
+            ) from exc
+        if region.id != "H-RAM" or not region.writable:
+            raise m.ProtocolError(
+                f"hyperpreset {index} is in {region.id}, which is not "
+                f"writable here: only H-RAM can be replaced"
+            )
+        try:
+            width = len(words)
+        except TypeError as exc:
+            raise m.ProtocolError(
+                "a hyperpreset body is "
+                f"{m.HYPERPRESET_WORDS} words; got a body with no length"
+            ) from exc
+        if width != m.HYPERPRESET_WORDS:
+            raise m.ProtocolError(
+                f"a hyperpreset body is {m.HYPERPRESET_WORDS} words; "
+                f"got {width}"
+            )
+        values = list(words)
+        # Validate every word fits the fourteen-bit (signed) range,
+        # the same check the wire framing applies, before anything
+        # is stored or recorded.
+        m.to_words(values)
+        stored = [value & 0x3FFF for value in values]
+        self.hyperpreset_overrides[index] = stored
+        self.hyperpreset_writes.append((index, list(stored)))
 
     # --- the one thing that makes a sound ----------------------------------
 
