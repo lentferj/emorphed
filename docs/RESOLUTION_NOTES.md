@@ -116,6 +116,13 @@ direction, so none of its code was read into this project. E-mu's own
 specification is complete and was sufficient — it is cited in every
 docstring that depends on it.
 
+One later, narrow exception in kind: the Hyperpreset Data send frame
+(`0x45`) was cross-checked against Edisyn as an implementation-derived
+reference (frame shape/fields compared; no code copied, no Apache-2.0 code
+read into this project). That cross-check is recorded as synthetic and
+unverified in §33; it is not a confirmation and does not relax the
+no-code-copied boundary.
+
 ## 9. Rules carried in from the sibling projects
 
 Arrived with the ported code: workers do MIDI and nothing else, because
@@ -1191,3 +1198,49 @@ file send are transcribed and exercised synthetically; no unit has
 been driven through them. The only hardware evidence for a preset
 write remains the one-slot send of 2026-12-13. The bench questions
 are TODO item 14.
+
+## 33. H-RAM hyperpreset write path — transcribed, synthetic/unverified (bench open)
+
+**Source: this codebase (synthetic) + an implementation-derived Edisyn
+cross-check. No hardware confirmation.** A Hyperpreset Data send path for
+`H-RAM` exists in code, but it has **not** been run against a Morpheus and
+must not be described as verified, confirmed or working.
+
+**Frame facts (transcribed, implementation-derived).**
+`emu/messages.py` `hyperpreset_data` (docstring, `emu/messages.py:690`) builds
+`F0 18 0C dd 45 01 nn 0n ... cs F7`: command `0x45`
+(`Command.HYPERPRESET_DATA`), version byte `0x01`, fourteen-bit number
+low-seven-first, then the 237-word (474-byte) body encoded by `to_words`
+(each signed fourteen-bit word low-seven-first), then the low-seven-bits
+checksum of the body bytes (`checksum`), then `F7`. The body width is
+`HYPERPRESET_WORDS == 237` (`messages.HYPERPRESET_WORDS`;
+`Command.SIZES[HYPERPRESET_DATA] == 2 + 2 * HYPERPRESET_WORDS == 476`).
+The docstring records the derivation as "derived from the Edisyn cross-check
+and this module's existing parser (`Command.SIZES` / `_NUMBERED`), not
+verified against hardware". This is an **implementation-derived cross-check**
+(frame shape/fields compared as a reference); **no Edisyn code was copied**
+into this project and the Apache-2.0/GPL-2.0 boundary noted in §8 remains
+respected. The frame is therefore transcribed and internally consistent with
+the parser, not confirmed by a unit.
+
+**Write boundary (code, fail-closed).** `emu/bridge.py` `send_hyperpreset`
+accepts only index 0-127 and refuses any index whose region is not
+`H-RAM` / not writable before a byte is sent (`banks.region_for` plus an
+explicit `H-RAM` writable check); it also refuses a body whose width is
+not 237 or whose words are not representable. `emu/hypersend.py` plans the
+whole selection first (non-hyperpreset row / unwritable region / duplicate
+target / overrun refuses before any request), reads and safety-copies every
+target before the first write, writes then reads back, and reports only
+all-237-word agreement as sent. Unlike the preset sweep it stops at the
+first uncertain write (`uncertain` + `unattempted`) because a slot's state
+is unknown after a failed/uncertain read-back. `H-CARD` is source-only and
+is never a write target.
+
+**Bench (open evidence, human-run only).** `tools/bench_hyperpreset_write.py`
+is the one-slot proof: it reads H-RAM `--index` (0-127 only), saves a
+backup, writes a replacement body, reads back and compares all 237 words,
+then restores the original and reads back again. It requires `--yes` and a
+TTY, refuses H-CARD/non-range indices and malformed bodies, and is not run
+by agents. **No run has been recorded.** The bench remains the open evidence
+item until a human records results; until then the path stays
+synthetic/unverified and no hardware support is claimed.

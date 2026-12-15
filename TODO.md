@@ -42,6 +42,23 @@ Open, and needing a human with a unit:
   choice: no other version was offered by the unit.
 - **SMF support.** Refused on purpose. A real event/VLQ/continuation parser
   is not in this window and would need its own evidence.
+- **H-RAM hyperpreset write — SYNTHETIC, unverified (bench open).** A
+  transcribed Hyperpreset Data (`0x45`, 237-word body) send path exists
+  (`emu/messages.py` `hyperpreset_data`, frame docstring notes the Edisyn
+  cross-check and parser/size tables as the derivation source;
+  `emu/bridge.py` `send_hyperpreset` refuses non-`H-RAM` before send;
+  `emu/hypersend.py` plans/reads safety-copies/writes/read-backs and stops
+  at the first uncertain write). Frame facts are implementation-derived from
+  an Edisyn cross-check and this module's existing parser/size tables
+  (`messages.Command.SIZES` / `_NUMBERED`, `HYPERPRESET_WORDS`); **no Edisyn
+  code was copied** and nothing here is confirmed on hardware. Only `H-RAM`
+  (0-127) is a write target; `H-CARD` (128-255) is source-only and refused
+  before a byte is sent. The one-slot human-run bench
+  (`tools/bench_hyperpreset_write.py`: read, backup, write replacement,
+  read back 237 words, restore, read back 237 words; requires `--yes` and a
+  TTY; refuses H-CARD) is **open evidence** — no run has been recorded. Until
+  a human records results this stays open and the path remains
+  synthetic/unverified.
 
 ## Bench run, 2026-12-13 — first hardware contact for the library wave
 

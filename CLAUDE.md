@@ -95,15 +95,30 @@ This is the fact that shapes everything:
 
 ## Hardware rules
 
-- **emorphed writes midimap parameters, the preset edit buffer, and RAM
-  presets, and nothing else.** The preset **edit buffer** is loaded by
-  Parameter Data (parameters 8192-8469, manual pp.229 and 250) for a
-  preview; it is a live buffer, never a stored slot. Preset Data is sent
-  only by the library send (`i` / `db-send`) and the file send
-  (`morphcli db-file-send`), only to `P-RAM`, and only behind the fence
-  below. Hyperpreset Data is never sent; `P-ROM` and
-  `P-CARD` are marked not writable and are refused before anything is read.
-  Presets are otherwise read, selected or backed up.
+- **Write boundary (explicit).** emorphed writes midimap parameters, the
+  preset edit buffer, RAM presets, and -- synthetically, not verified on
+  hardware -- RAM hyperpresets (`H-RAM` only). Nothing else is written.
+  - The preset **edit buffer** is loaded by Parameter Data (parameters
+    8192-8469, manual pp.229 and 250) for a preview; it is a live buffer,
+    never a stored slot.
+  - Preset Data is sent only by the library send (`i` / `db-send`) and the
+    file send (`morphcli db-file-send`), only to `P-RAM`, and only behind the
+    fence below. `P-ROM` and `P-CARD` are marked not writable and are refused
+    before anything is read.
+  - Hyperpreset Data (`0x45`, 237-word body) has a transcribed send path for
+    **`H-RAM` only** (`emu/messages.py` `hyperpreset_data`; `emu/bridge.py`
+    `send_hyperpreset`; `emu/hypersend.py` plan/read-safety-copy/write/read-back,
+    stopping at the first uncertain write). The frame facts are
+    implementation-derived from an Edisyn cross-check and this module's
+    existing parser/size tables (`messages.Command.SIZES` / `_NUMBERED`,
+    `HYPERPRESET_WORDS`); **no Edisyn code was copied**, and the path is
+    **synthetic/unverified** -- it has not been run against a unit and must
+    not be described as confirmed or working. `H-CARD` is **source-only**:
+    it is marked not writable (`emu/banks.py`) and is refused before a byte
+    is sent by the bridge and by the hypersend planner; there is no
+    H-CARD/ROM hyperpreset write path.
+  - Presets and hyperpresets are otherwise read, selected (presets and
+    hyperpresets; midimaps by SysEx menu switch) or backed up.
 - **The hardware suite stays read-only.** Its vocabulary is information
   requests, name requests, data reads, and the Bank Select / Program Change
   pair from `select_messages`. `select` and the preview audition are the
@@ -280,6 +295,33 @@ checks, safety copy and read-back. Source rows show their provenance
 as `"<REGION> <number:03d>"` (for example `P-ROM 000`, `P-CARD 000`):
 the display number within its own region, never a P-RAM destination
 and never a program change.
+
+## Hyperpreset sends are fenced (H-RAM only, synthetic)
+
+The hyperpreset write path exists in code but is **not verified on
+hardware**. It follows the same fence shape as preset sends
+(`emu/hypersend.py`, `emu/bridge.py` `send_hyperpreset`, `emu/messages.py`
+`hyperpreset_data`):
+
+- **`H-RAM` only.** `H-CARD` is source-only / not writable (`emu/banks.py`) and
+  is refused before a byte is sent by the bridge and the planner. There is no
+  card/ROM hyperpreset write path.
+- **Plan the whole selection first.** A non-hyperpreset row, an unwritable
+  region, a duplicate target, or an overrun refuses before a single request is
+  sent.
+- **Read and safety-copy every target before the first write.** The words each
+  slot holds are read and a safety copy is written under the backup tree; a
+  failed read or a failed copy refuses the send with nothing written.
+- **Every write is read back.** Only an agreeing read-back on all 237 words is
+  reported as sent. Unlike the preset sweep, a write that is uncertain
+  (error/timeout/disagreement on read-back) stops the sweep: the slot is
+  reported `uncertain` and remaining targets `unattempted`, because the slot's
+  state is not known.
+- **Human-run bench only.** `tools/bench_hyperpreset_write.py` is the one-slot
+  proof tool (read, back up, write a replacement, read back, restore, read
+  back). It requires `--yes` and a TTY, refuses H-CARD, and is **not run by
+  agents**. No run has been recorded; the path remains synthetic/unverified
+  until a human records results.
 
 ## Previews are fenced (library preview, presets only)
 
