@@ -14,3 +14,18 @@ config.toml
 
 # Local agent tooling state; never part of the published tree.
 .opencode/
+
+# Local AI assistant instructions and orchestration files.
+/CLAUDE.md
+/docs/PROMPT-emorphed-parity.md
+/docs/PROMPT-fix-all-findings.md
+/docs/PROMPT-fix-remaining.md
+/docs/PROMPT-fix-review-2.md
+/docs/PROMPT-fix-review-findings.md
+/docs/PROMPT-midimap-default.md
+/docs/PROMPT-midimap-editor.md
+/docs/PROMPT-midimap-gate.md
+/docs/PROMPT-midimap-presets.md
+/docs/PROMPT-midimap-store.md
+/docs/PROMPT-midimap-undo.md
+/docs/PROMPT-resolve-todos.md
